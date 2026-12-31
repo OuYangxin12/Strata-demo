@@ -118,6 +118,9 @@ class MoEDrive:
         self._win_cpu_jobs: int = 0
         self._win_total_misses: int = 0
 
+    def _stage_blob(self, dst: torch.Tensor, host_blob: torch.Tensor) -> None:
+        dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
+
     def begin_window(self) -> None:
         self._win_cpu_ms = 0.0
         self._win_cpu_jobs = 0
@@ -244,7 +247,7 @@ class MoEDrive:
                 for stage_slot, eid in enumerate(chunk):
                     host_blob = self.store.get_blob(layer_idx, eid)
                     dst = self.staging_arena[stage_slot * stride : (stage_slot + 1) * stride]
-                    dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
+                    self._stage_blob(dst, host_blob)
                     self.stats.pcie_bytes_total += stride
                 for stage_slot, eid in enumerate(chunk):
                     rows = [r for (r, _) in expert_to_refs[eid]]

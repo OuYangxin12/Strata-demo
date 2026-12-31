@@ -1,0 +1,662 @@
+{
+  "model": "Qwen3.8-Flash-Next-GSQ-RCO-IQ2_XS-00001-of-00002.gguf",
+  "gpu": "NVIDIA GeForce RTX 4090 D",
+  "torch": "2.8.0+cu128",
+  "prompt": "Hello",
+  "prompt_ids": [
+    9419
+  ],
+  "tokens": 3,
+  "slots": 8,
+  "ram_capacity": 2048,
+  "threads": 4,
+  "workers": 16,
+  "load_s": 43.090022399999725,
+  "runs": [
+    {
+      "name": "first",
+      "traced": true,
+      "pcie_fraction": 0.375,
+      "wall_ms": 40414.118300001064,
+      "prefill_ms": 0.003600000127335079,
+      "decode_ms": 40413.85009999976,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.07423197722010696,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 524,
+        "disk_reads": 915,
+        "disk_bytes_read": 1323929600,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 575,
+        "cpu_miss_calls": 864,
+        "pcie_bytes_total": 1589760000
+      },
+      "host_ms": {
+        "gdn": 267.800100002205,
+        "router": 62.07110000468674,
+        "dequant_IQ2_S": 17508.361900057935,
+        "mapped_slice": 536.9480999579537,
+        "dequant_Q2_0": 5934.492500016859,
+        "pack_q4": 6396.30510000643,
+        "ram_insert": 636.9483000016771,
+        "store": 755.0181999340566,
+        "cpu_submit": 13.841199997841613,
+        "gpu_hit": 20.029899998917244,
+        "h2d": 133.31870000547497,
+        "gpu_miss": 281.75759995065164,
+        "cpu_join": 244.44360000779852,
+        "dispatch_merge": 862.5778000550781,
+        "shared": 55.03899999530404,
+        "dequant_IQ4_NL": 1.9924999978684355,
+        "ple": 18.060400003378163,
+        "dequant_IQ2_XXS": 4950.509700014663,
+        "qsa": 87.77889999691979,
+        "dequant_IQ1_M": 1245.6987000041408,
+        "other": 401.1249999912252
+      },
+      "calls": {
+        "gdn": 108,
+        "router": 144,
+        "dispatch_merge": 144,
+        "store": 1439,
+        "mapped_slice": 2745,
+        "dequant_IQ2_S": 1334,
+        "dequant_Q2_0": 915,
+        "pack_q4": 915,
+        "ram_insert": 915,
+        "cpu_submit": 144,
+        "gpu_hit": 1,
+        "h2d": 575,
+        "gpu_miss": 575,
+        "cpu_join": 864,
+        "shared": 144,
+        "ple": 3,
+        "dequant_IQ4_NL": 3,
+        "dequant_IQ2_XXS": 382,
+        "qsa": 36,
+        "dequant_IQ1_M": 114
+      },
+      "cuda_ms": {
+        "gdn": 330.315554022789,
+        "router": 65.81929606571794,
+        "gpu_hit": 19.943424224853516,
+        "h2d": 95.77926405519247,
+        "gpu_miss": 279.6804797425866,
+        "shared": 50.35731199383736,
+        "qsa": 99.99292731285095
+      },
+      "summary": {
+        "ram_hit_pct": 36.414176511466295,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 1516.11328125,
+        "dequant_ms": 29641.055300091466,
+        "conversion_pct": 89.17022544593519
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "repeat",
+      "traced": true,
+      "pcie_fraction": 0.375,
+      "wall_ms": 4099.47270000157,
+      "prefill_ms": 0.0027999994927085936,
+      "decode_ms": 4099.252699999852,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.7318407084296386,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 575,
+        "cpu_miss_calls": 864,
+        "pcie_bytes_total": 1589760000
+      },
+      "host_ms": {
+        "gdn": 117.11039999863715,
+        "router": 26.98069999132713,
+        "store": 3.609400020650355,
+        "cpu_submit": 6.847500002550078,
+        "gpu_hit": 1.0270000002492452,
+        "h2d": 180.8237999885023,
+        "gpu_miss": 961.3421000103699,
+        "cpu_join": 717.5867999703769,
+        "dispatch_merge": 1773.0842999990273,
+        "shared": 55.39410000346834,
+        "dequant_IQ4_NL": 1.9064999996771803,
+        "ple": 9.57889999881445,
+        "qsa": 53.5641000024043,
+        "other": 190.61710001551546
+      },
+      "calls": {
+        "gdn": 108,
+        "router": 144,
+        "dispatch_merge": 144,
+        "store": 1439,
+        "cpu_submit": 144,
+        "gpu_hit": 1,
+        "h2d": 575,
+        "gpu_miss": 575,
+        "cpu_join": 864,
+        "shared": 144,
+        "ple": 3,
+        "dequant_IQ4_NL": 3,
+        "qsa": 36
+      },
+      "cuda_ms": {
+        "gdn": 197.53491216897964,
+        "router": 47.90608008950949,
+        "gpu_hit": 0.9871360063552856,
+        "h2d": 134.39433616399765,
+        "gpu_miss": 957.3772815465927,
+        "shared": 87.66518476605415,
+        "qsa": 98.94188809394836
+      },
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 1516.11328125,
+        "dequant_ms": 1.9064999996771803,
+        "conversion_pct": 0.04650598111499682
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "gpu_misses",
+      "traced": true,
+      "pcie_fraction": 1.0,
+      "wall_ms": 1185.1165999996738,
+      "prefill_ms": 0.002800001311697997,
+      "decode_ms": 1184.8704000003636,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 2.531922478609542,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1437,
+        "disk_reads": 2,
+        "disk_bytes_read": 2816000,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 1439,
+        "cpu_miss_calls": 0,
+        "pcie_bytes_total": 3978547200
+      },
+      "host_ms": {
+        "gdn": 86.30509999238711,
+        "router": 22.541299991644337,
+        "gpu_hit": 0.20029999905091245,
+        "store": 3.020799977093702,
+        "h2d": 37.19709999131737,
+        "gpu_miss": 193.62620001811592,
+        "dispatch_merge": 571.549500024048,
+        "shared": 31.904499996016966,
+        "dequant_IQ4_NL": 1.8655000003491296,
+        "ple": 3.246600001148181,
+        "qsa": 42.59089999868593,
+        "dequant_IQ2_XXS": 18.51639999949839,
+        "mapped_slice": 0.9625000002415618,
+        "dequant_Q2_0": 10.158199998841155,
+        "pack_q4": 12.658299998292932,
+        "ram_insert": 1.319099999818718,
+        "dequant_IQ2_S": 19.112300000415416,
+        "other": 128.342000012708
+      },
+      "calls": {
+        "gdn": 108,
+        "router": 144,
+        "dispatch_merge": 144,
+        "gpu_hit": 1,
+        "store": 1439,
+        "h2d": 1439,
+        "gpu_miss": 1439,
+        "shared": 144,
+        "ple": 3,
+        "dequant_IQ4_NL": 3,
+        "qsa": 36,
+        "mapped_slice": 6,
+        "dequant_IQ2_XXS": 2,
+        "dequant_Q2_0": 2,
+        "pack_q4": 2,
+        "ram_insert": 2,
+        "dequant_IQ2_S": 2
+      },
+      "cuda_ms": {
+        "gdn": 125.44035121798515,
+        "router": 21.807936158031225,
+        "gpu_hit": 0.17817600071430206,
+        "h2d": 154.8881290704012,
+        "gpu_miss": 240.69235085509717,
+        "shared": 33.76048020273447,
+        "qsa": 53.60873618721962
+      },
+      "summary": {
+        "ram_hit_pct": 99.86101459346769,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 3794.23828125,
+        "dequant_ms": 49.65239999910409,
+        "conversion_pct": 5.257769572834789
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "cpu_misses",
+      "traced": true,
+      "pcie_fraction": 0.0,
+      "wall_ms": 6314.2835999988165,
+      "prefill_ms": 0.002099999619531445,
+      "decode_ms": 6308.410499999809,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.47555560945187236,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 0,
+        "cpu_miss_calls": 1439,
+        "pcie_bytes_total": 0
+      },
+      "host_ms": {
+        "gdn": 133.74279998606653,
+        "router": 30.948800022088108,
+        "store": 2.1831999911228195,
+        "cpu_submit": 12.16690000728704,
+        "gpu_hit": 1.3144999993528472,
+        "cpu_join": 4377.597299935587,
+        "dispatch_merge": 1385.1050000776013,
+        "shared": 71.63640000544547,
+        "dequant_IQ4_NL": 2.368400000705151,
+        "ple": 12.027600001601968,
+        "qsa": 63.677199999801815,
+        "other": 221.51549997215625
+      },
+      "calls": {
+        "gdn": 108,
+        "router": 144,
+        "dispatch_merge": 144,
+        "store": 1439,
+        "cpu_submit": 144,
+        "gpu_hit": 1,
+        "cpu_join": 1439,
+        "shared": 144,
+        "ple": 3,
+        "dequant_IQ4_NL": 3,
+        "qsa": 36
+      },
+      "cuda_ms": {
+        "gdn": 263.93177527189255,
+        "router": 50.4018876850605,
+        "gpu_hit": 1.215232014656067,
+        "shared": 114.22310360521078,
+        "qsa": 98.93299162387848
+      },
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 0.0,
+        "dequant_ms": 2.368400000705151,
+        "conversion_pct": 0.03750860985568648
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "control",
+      "traced": false,
+      "pcie_fraction": 0.375,
+      "wall_ms": 3968.4451000011904,
+      "prefill_ms": 0.002599999788799323,
+      "decode_ms": 3962.9918999999063,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.7570038182515768,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 575,
+        "cpu_miss_calls": 864,
+        "pcie_bytes_total": 1589760000
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 1516.11328125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "gpu_control",
+      "traced": false,
+      "pcie_fraction": 1.0,
+      "wall_ms": 1232.7843999992183,
+      "prefill_ms": 0.003300001480965875,
+      "decode_ms": 1227.2087000001193,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 2.4445719786697313,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 1439,
+        "cpu_miss_calls": 0,
+        "pcie_bytes_total": 3978547200
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 3794.23828125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "cpu_control",
+      "traced": false,
+      "pcie_fraction": 0.0,
+      "wall_ms": 6630.928499998845,
+      "prefill_ms": 0.002599999788799323,
+      "decode_ms": 6630.612599999949,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.4524468825097734,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 0,
+        "cpu_miss_calls": 1439,
+        "pcie_bytes_total": 0
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 0.0,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "gpu_control",
+      "traced": false,
+      "pcie_fraction": 1.0,
+      "wall_ms": 1195.3063000000839,
+      "prefill_ms": 0.0024000000848900527,
+      "decode_ms": 1195.1195999990887,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 2.5102090200865987,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 1439,
+        "cpu_miss_calls": 0,
+        "pcie_bytes_total": 3978547200
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 3794.23828125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "cpu_control",
+      "traced": false,
+      "pcie_fraction": 0.0,
+      "wall_ms": 6514.621199999965,
+      "prefill_ms": 0.0021000014385208488,
+      "decode_ms": 6509.483400001045,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.4608660650397416,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 0,
+        "cpu_miss_calls": 1439,
+        "pcie_bytes_total": 0
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 0.0,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "control",
+      "traced": false,
+      "pcie_fraction": 0.375,
+      "wall_ms": 3951.4479000008578,
+      "prefill_ms": 0.002599999788799323,
+      "decode_ms": 3951.2111999993067,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.7592608565192684,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 575,
+        "cpu_miss_calls": 864,
+        "pcie_bytes_total": 1589760000
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 1516.11328125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "cpu_control",
+      "traced": false,
+      "pcie_fraction": 0.0,
+      "wall_ms": 6674.987400001555,
+      "prefill_ms": 0.003200000719516538,
+      "decode_ms": 6674.727399999028,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.44945655758172787,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 0,
+        "cpu_miss_calls": 1439,
+        "pcie_bytes_total": 0
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 0.0,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "control",
+      "traced": false,
+      "pcie_fraction": 0.375,
+      "wall_ms": 3657.356300000174,
+      "prefill_ms": 0.002599999788799323,
+      "decode_ms": 3657.105900001625,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 0.8203207897257411,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 575,
+        "cpu_miss_calls": 864,
+        "pcie_bytes_total": 1589760000
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 1516.11328125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    },
+    {
+      "name": "gpu_control",
+      "traced": false,
+      "pcie_fraction": 1.0,
+      "wall_ms": 805.3266999995685,
+      "prefill_ms": 0.0024000000848900527,
+      "decode_ms": 805.1593000000139,
+      "tokens": [
+        0,
+        1165,
+        3849
+      ],
+      "text": "! We’ve",
+      "decode_tps": 3.7259707488939746,
+      "peak_cuda_mib": 9816.3857421875,
+      "counters": {
+        "ram_hits": 1439,
+        "disk_reads": 0,
+        "disk_bytes_read": 0,
+        "total_expert_calls": 1440,
+        "vram_hit_calls": 1,
+        "pcie_miss_calls": 1439,
+        "cpu_miss_calls": 0,
+        "pcie_bytes_total": 3978547200
+      },
+      "host_ms": {},
+      "calls": {},
+      "cuda_ms": {},
+      "summary": {
+        "ram_hit_pct": 100.0,
+        "vram_hit_pct": 0.06944444444444445,
+        "staging_mib": 3794.23828125,
+        "dequant_ms": null,
+        "conversion_pct": null
+      },
+      "same_tokens": true
+    }
+  ]
+}
