@@ -39,6 +39,17 @@ def test_native_storage_without_conversion(monkeypatch):
         assert store.stats.ram_hits == 1 and store.stats.disk_reads == 2
         with pytest.raises(IndexError):
             store.get_blob(0, 2)
+    with NativeExpertStore(None, cfg, layout, 1, False, layout.slot_stride) as store:
+        original = store.get_blob(1, 0)
+        store.get_blob(0, 1)
+        assert store.is_in_ram(1, 0)
+        assert store.reserve_used == original.numel()
+        assert torch.equal(store.get_blob(1, 0), original)
+        assert store.reserve_hits == 1 and store.stats.disk_reads == 2
+        store.get_blob(1, 1)
+        assert not store.is_in_ram(0, 1)
+        assert store.reserve_used <= store.reserve_limit
+    assert store.reserve_used == 0
     reader.tensor_info("blk.0.ffn_gate_exps.weight").type_name = "Q4_0"
     with pytest.raises(ValueError, match="Unsupported"):
         NativeLayout.inspect(reader, cfg)

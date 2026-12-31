@@ -1,4 +1,5 @@
 """Read routed GGUF experts without converting or padding their quantized bytes."""
+from collections import OrderedDict
 from dataclasses import dataclass
 
 import torch
@@ -39,9 +40,47 @@ class NativeLayout:
 
 
 class NativeExpertStore(ExpertStore):
-    def __init__(self, path, cfg, layout, capacity, pin):
+    def __init__(self, path, cfg, layout, capacity, pin, reserve_bytes=0):
         super().__init__(cfg.n_layers, cfg.n_experts, layout, ram_capacity=capacity, pin_memory=pin)
+        if reserve_bytes < 0:
+            raise ValueError("RAM reserve must be nonnegative")
+        self.reserve_limit = reserve_bytes
+        self.reserve_used = 0
+        self.reserve_hits = 0
+        self._reserve = OrderedDict()
         self.reader = ShardedGGUFReader(path)
+
+    def is_in_ram(self, layer, expert):
+        return super().is_in_ram(layer, expert) or (layer, expert) in self._reserve
+
+    def get_blob(self, layer, expert):
+        key = (layer, expert)
+        if not self.reserve_limit or key in self._ram_lru:
+            return super().get_blob(layer, expert)
+        blob = self._reserve.pop(key, None)
+        if blob is None:
+            blob = self._read_from_disk(layer, expert)
+        else:
+            self.reserve_used -= blob.numel()
+            self.reserve_hits += 1
+            self.stats.ram_hits += 1
+        if len(self._ram_lru) >= self.ram_capacity:
+            old_key, old = self._ram_lru.popitem(last=False)
+            if old.numel() <= self.reserve_limit:
+                while self.reserve_used + old.numel() > self.reserve_limit:
+                    _, victim = self._reserve.popitem(last=False)
+                    self.reserve_used -= victim.numel()
+                # Keep the secondary tier pageable even when the hot tier is pinned.
+                if old.is_pinned():
+                    old = torch.empty_like(old, pin_memory=False).copy_(old)
+                self._reserve[old_key] = old
+                self.reserve_used += old.numel()
+        return self._put_ram(key, blob)
+
+    def reserve_stats(self):
+        return dict(reserve_limit_bytes=self.reserve_limit, reserve_used_bytes=self.reserve_used,
+                    reserve_experts=len(self._reserve), reserve_hits=self.reserve_hits)
+
 
     def _read_from_disk(self, layer, expert):
         if not 0 <= layer < self.n_layers or not 0 <= expert < self.n_experts:
@@ -65,5 +104,8 @@ class NativeExpertStore(ExpertStore):
         return src.pin_memory() if self.pin_memory else src
 
     def close(self):
+        self._reserve.clear()
+        self._ram_lru.clear()
+        self.reserve_used = 0
         self.reader.close()
         super().close()

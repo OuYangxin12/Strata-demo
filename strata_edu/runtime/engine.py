@@ -221,6 +221,7 @@ class StrataEngine:
         verbose: bool = False,
         lazy_experts: bool = False,
         native_experts: bool = False,
+        ram_reserve_mib: int = 0,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -243,6 +244,7 @@ class StrataEngine:
             verbose=verbose,
             lazy_experts=lazy_experts,
             native_experts=native_experts,
+            ram_reserve_mib=ram_reserve_mib,
         )
         tokenizer: TokenizerLike = (
             GGUFVocabTokenizer(metadata)
@@ -570,6 +572,7 @@ class StrataEngine:
                 "slots_lent_total": self.cache.stats.slots_lent_total,
             },
             "tier1_2_store": {
+                **(self.store.reserve_stats() if self.drive.native is not None else {}),
                 "ram_capacity": self.store.ram_capacity,
                 "ram_resident": self.store.ram_resident_count,
                 "ram_hits": self.store.stats.ram_hits,

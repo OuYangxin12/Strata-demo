@@ -61,6 +61,7 @@ def main() -> None:
     parser.add_argument("--pack-cache", default=None)
     parser.add_argument("--profile", default=None)
     parser.add_argument("--vram-slots", type=int, default=None)
+    parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
     parser.add_argument("--ram-capacity", type=int, default=None)
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--device", default="auto")
@@ -71,6 +72,8 @@ def main() -> None:
     parser.add_argument("--no-spec", action="store_true")
     parser.add_argument("--print-telemetry", action="store_true")
     args = parser.parse_args()
+    if args.ram_reserve_mib < 0 or (args.ram_reserve_mib and not args.native_experts):
+        parser.error("--ram-reserve-mib requires native experts and a nonnegative size")
     if args.native_experts and (not args.qwen38_gguf or args.self_demo or args.hf_moe or args.pack_cache):
         parser.error("--native-experts requires --qwen38-gguf without --pack-cache, --hf-moe or --self-demo")
 
@@ -110,7 +113,7 @@ def main() -> None:
         engine = StrataEngine.from_qwen38_gguf(
             args.qwen38_gguf,
             lazy_experts=args.lazy_experts,
-            native_experts=args.native_experts,
+            native_experts=args.native_experts, ram_reserve_mib=args.ram_reserve_mib,
             pack_cache_path=args.pack_cache,
             profile_path=args.profile,
             vram_slots=args.vram_slots,

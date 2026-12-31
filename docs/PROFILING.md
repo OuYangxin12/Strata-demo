@@ -66,3 +66,9 @@ $env:STRATA_TEST_GGUF = $model
 另一次独立请求使用 `The capital of France is`，关闭投机解码，生成 16 token。输出为 ` Paris. The capital of Germany is Berlin. The capital of Italy is Rome.`。预填充 4.20 秒，解码 9.02 秒（1.77 tok/s）。本次有 3057 次专家读取、8 次缓存交换，CPU 专家任务为零。该请求没有同提示旧版基准。
 
 真实权重测试选取每种 Gate/Up 编码首次出现层的首尾专家，将原生 GPU 输出与独立反量化后的 PyTorch FP32 投影及 SwiGLU 结果比较，绝对和相对容差均为 1e-4。测试依赖本机 Strata 量化表。没有设置 STRATA_TEST_GGUF 时跳过此项。
+
+## 按需扩展 RAM 驻留
+
+`--native-experts --ram-capacity 2048 --ram-reserve-mib 4096` 允许热缓存淘汰的专家在普通内存另驻留最多 4096 MiB。按实际字节数执行 LRU 淘汰，命中时晋升回锁页区。该预算不包含热缓存、PyTorch 分配器及模型其他部分，默认 0 关闭。报告中 reserve_hits 为累计值，ram_hits 包括两级命中。
+
+[真实模型结果](profile_ram_4090d.json) 使用 8 个显存槽、上述内存配置、提示 The capital of France is 和 16 个新 token。首次请求读取 2930 个专家，额外驻留 890 个（约 1.19 GiB）。第二轮普通内存命中 2251 次，GGUF 专家读取为零。两次关闭探针的重复请求解码中位数为 2.80 tok/s。

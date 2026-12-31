@@ -147,12 +147,15 @@ def main():
     parser.add_argument("--native-experts", action="store_true", help="Profile compressed GPU experts only")
     parser.add_argument("--prompt", default="Hello")
     parser.add_argument("--tokens", type=int, default=3)
+    parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
     parser.add_argument("--ram-capacity", type=int, default=2048)
     parser.add_argument("--vram-slots", type=int, default=8)
     parser.add_argument("--output", type=Path, default=Path("expert-profile.json"))
     parser.add_argument("--controls", type=int, default=1,
                         help="Uninstrumented repeats per miss policy")
     args = parser.parse_args()
+    if args.ram_reserve_mib < 0 or (args.ram_reserve_mib and not args.native_experts):
+        parser.error("--ram-reserve-mib requires native experts and a nonnegative size")
     if min(args.tokens, args.ram_capacity, args.vram_slots, args.controls) < 1:
         parser.error("tokens and capacities must be positive")
     if args.output.suffix.lower() != ".json":
@@ -160,7 +163,7 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
     e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
-        native_experts=args.native_experts, device="cuda",
+        native_experts=args.native_experts, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:
         torch.cuda.synchronize()
@@ -184,6 +187,8 @@ def main():
             cases.extend(controls[i % 3:] + controls[:i % 3])
         for name, share, traced in cases:
             row = run(e, ids, args.tokens, name, share, traced)
+            if args.native_experts:
+                row["reserve"] = e.store.reserve_stats()
             row["summary"] = summarize(row)
             row["same_tokens"] = not report["runs"] or row["tokens"] == report["runs"][0]["tokens"]
             report["runs"].append(row)

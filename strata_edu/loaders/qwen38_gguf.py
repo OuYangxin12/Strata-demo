@@ -185,8 +185,11 @@ def load_qwen38_gguf_model_and_store(
     verbose: bool = False,
     lazy_experts: bool = False,
     native_experts: bool = False,
+    ram_reserve_mib: int = 0,
 ) -> Tuple[HybridMoEConfig, HybridMoEDenseModel, ExpertStore, Dict[str, Any]]:
     """Load a Qwen3.8-Flash-Next GGUF file (single or multi-shard) into Strata-Edu."""
+    if ram_reserve_mib < 0 or (ram_reserve_mib and not native_experts):
+        raise ValueError("RAM reserve requires native experts and a nonnegative size")
     first_path = Path(gguf_path[0] if isinstance(gguf_path, (list, tuple)) else gguf_path)
     pack_path = (
         Path(pack_cache_path)
@@ -310,7 +313,7 @@ def load_qwen38_gguf_model_and_store(
     if native_experts:
         store = NativeExpertStore(gguf_path, cfg, native_layout,
                                   2048 if ram_capacity is None else ram_capacity,
-                                  pin_memory and dev.type == "cuda")
+                                  pin_memory and dev.type == "cuda", ram_reserve_mib * 2**20)
     elif lazy_experts:
         store = _LazyGGUFStore(gguf_path, cfg, ram_capacity if ram_capacity is not None else 128,
                                pin_memory and dev.type == "cuda")
