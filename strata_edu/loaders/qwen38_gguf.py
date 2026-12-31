@@ -184,6 +184,7 @@ def load_qwen38_gguf_model_and_store(
     group_size: int = DEFAULT_GROUP_SIZE,
     verbose: bool = False,
     lazy_experts: bool = False,
+    native_experts: bool = False,
 ) -> Tuple[HybridMoEConfig, HybridMoEDenseModel, ExpertStore, Dict[str, Any]]:
     """Load a Qwen3.8-Flash-Next GGUF file (single or multi-shard) into Strata-Edu."""
     first_path = Path(gguf_path[0] if isinstance(gguf_path, (list, tuple)) else gguf_path)
@@ -197,7 +198,12 @@ def load_qwen38_gguf_model_and_store(
         metadata = dict(reader.metadata)
         cfg = parse_qwen38_gguf_config(metadata, max_seq_len=max_seq_len, group_size=group_size)
         layout = cfg.expert_layout
-        need_repack = not lazy_experts and not _pack_matches_geometry(pack_path, cfg)
+        if native_experts:
+            from strata_edu.storage.native_experts import NativeExpertStore, NativeLayout
+            if pack_cache_path is not None:
+                raise ValueError("Native GGUF experts cannot use a Q4 pack cache")
+            native_layout = NativeLayout.inspect(reader, cfg)
+        need_repack = not native_experts and not lazy_experts and not _pack_matches_geometry(pack_path, cfg)
 
         model = HybridMoEDenseModel(cfg)
         if reader.has_tensor("per_layer_token_embd.weight"):
@@ -301,7 +307,11 @@ def load_qwen38_gguf_model_and_store(
 
     dev = torch.device(device)
     model.to_compute_device(dev)
-    if lazy_experts:
+    if native_experts:
+        store = NativeExpertStore(gguf_path, cfg, native_layout,
+                                  2048 if ram_capacity is None else ram_capacity,
+                                  pin_memory and dev.type == "cuda")
+    elif lazy_experts:
         store = _LazyGGUFStore(gguf_path, cfg, ram_capacity if ram_capacity is not None else 128,
                                pin_memory and dev.type == "cuda")
     else:

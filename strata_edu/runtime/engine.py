@@ -125,7 +125,7 @@ class StrataEngine:
             n_slots=n_slots,
             n_layers=cfg.n_layers,
             n_experts=cfg.n_experts,
-            layout=cfg.expert_layout,
+            layout=store.layout,
             device=dev,
         )
         if profile_path is not None and Path(profile_path).exists():
@@ -137,7 +137,7 @@ class StrataEngine:
         drive = MoEDrive(
             cache=cache,
             store=store,
-            layout=cfg.expert_layout,
+            layout=store.layout,
             device=dev,
             backend=backend,
             cpu_cfg=cpu_cfg,
@@ -220,9 +220,19 @@ class StrataEngine:
         deterministic: bool = True,
         verbose: bool = False,
         lazy_experts: bool = False,
+        native_experts: bool = False,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
+        if native_experts:
+            if lazy_experts:
+                raise ValueError("Choose either native GGUF or lazy Q4 experts")
+            from strata_edu.kernels.ops import is_triton_usable
+            if dev.type != "cuda" or backend == "torch" or not is_triton_usable("cuda"):
+                raise ValueError("Native experts require CUDA and Triton")
+            if explicit_pcie_frac not in (None, 1.0):
+                raise ValueError("Native experts require all misses to run on GPU")
+            explicit_pcie_frac = 1.0
         cfg, model, store, metadata = load_qwen38_gguf_model_and_store(
             gguf_path=gguf_path,
             pack_cache_path=pack_cache_path,
@@ -232,6 +242,7 @@ class StrataEngine:
             pin_memory=(dev.type == "cuda"),
             verbose=verbose,
             lazy_experts=lazy_experts,
+            native_experts=native_experts,
         )
         tokenizer: TokenizerLike = (
             GGUFVocabTokenizer(metadata)
@@ -243,7 +254,7 @@ class StrataEngine:
             model=model,
             store=store,
             dev=dev,
-            vram_slots=16 if lazy_experts and vram_slots is None else vram_slots,
+            vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
             backend=backend,
             cpu_cfg=cpu_cfg,
@@ -542,7 +553,8 @@ class StrataEngine:
                 "n_experts": self.cfg.n_experts,
                 "top_k": self.cfg.top_k,
                 "hidden_dim": self.cfg.hidden_dim,
-                "expert_blob_bytes": self.cfg.expert_layout.slot_stride,
+                "expert_blob_bytes": self.store.layout.slot_stride,
+                "expert_format": "native_gguf" if self.drive.native is not None else "q4",
             },
             "tier0_vram_cache": {
                 "slots": self.cache.slots,

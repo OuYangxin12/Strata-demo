@@ -40,3 +40,29 @@ $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
 | 未命中全交 CPU | 6.51–6.68 | 6.63 | 0.45 |
 
 9 次无探针请求均没有读取新专家。即使 GPU 策略每次暂存区上传约 3794 MiB，仍比混合策略快约 3.3 倍。建议先减少首次访问时的专家转换，再针对真实长请求验证 GPU 分流比例。不能将重复请求的吞吐外推到持续出现新专家的开放生成。
+
+## 原生 GGUF 专家与 GPU 执行
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
+.\.venv\Scripts\python.exe examples/profile_experts.py $model --native-experts --controls 3 --output .venv/native.json
+$env:STRATA_TEST_GGUF = $model
+.\.venv\Scripts\python.exe -m pytest tests/test_native_experts.py -q
+```
+
+[原生实测 JSON](profile_native_4090d.json) 与 [Q4 基准](profile_4090d.json) 使用同一模型、同一短提示及相同槽数。原生模式只执行 GPU 路径，保留 first、repeat 和三轮 gpu_control。各轮输出均为 [0, 1165, 3849]。首次请求前已初始化模型并预热少量槽位，没有清空文件系统或 Triton 编译缓存。
+
+| 指标 | 旧路径 | 原生路径 |
+|---|---:|---:|
+| 模型加载 | 43.09 s | 41.52 s |
+| 首次请求含探针，旧路径为默认混合策略 | 40.41 s | 2.70 s |
+| 热缓存无探针，GPU 承担所有未命中，耗时中位数 | 1.195 s | 0.844 s |
+| 热缓存无探针，GPU 承担所有未命中，吞吐中位数 | 2.51 tok/s | 3.55 tok/s |
+| 未命中全交 GPU 的暂存上传量，3 token | 3794 MiB | 1980 MiB |
+
+首次请求约 15 倍的差距同时包含权重格式和调度变化，不含模型加载。热缓存两组 GPU 对照仅各 3 次，范围分别为 0.81–1.23 和 0.77–0.92 秒，存在重叠。去掉 Q4 二次量化后路由可以变化，首次专家读取数从 915 变成 918。
+
+另一次独立请求使用 `The capital of France is`，关闭投机解码，生成 16 token。输出为 ` Paris. The capital of Germany is Berlin. The capital of Italy is Rome.`。预填充 4.20 秒，解码 9.02 秒（1.77 tok/s）。本次有 3057 次专家读取、8 次缓存交换，CPU 专家任务为零。该请求没有同提示旧版基准。
+
+真实权重测试选取每种 Gate/Up 编码首次出现层的首尾专家，将原生 GPU 输出与独立反量化后的 PyTorch FP32 投影及 SwiGLU 结果比较，绝对和相对容差均为 1e-4。测试依赖本机 Strata 量化表。没有设置 STRATA_TEST_GGUF 时跳过此项。

@@ -13,7 +13,6 @@ from unittest.mock import patch
 import torch
 
 from strata_edu.loaders import gguf_io, qwen38_gguf
-from strata_edu.runtime import moe_drive
 from strata_edu.runtime.engine import StrataEngine
 
 
@@ -62,7 +61,7 @@ class Trace:
         watch(stack, e.drive.cpu_pool, "submit_batch", "cpu_submit")
         watch(stack, Future, "result", "cpu_join")
         watch(stack, e.drive, "_stage_blob", "h2d", True)
-        watch(stack, moe_drive, "moe_cached_expert",
+        watch(stack, e.drive, "_run_expert",
               lambda x, arena, *args, **kw: "gpu_hit" if arena is e.cache.arena else "gpu_miss", True)
         if hasattr(e.model, "qwen_ple"):
             watch(stack, e.model.qwen_ple, "forward", "ple")
@@ -145,6 +144,7 @@ def print_summary(report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("gguf", type=Path)
+    parser.add_argument("--native-experts", action="store_true", help="Profile compressed GPU experts only")
     parser.add_argument("--prompt", default="Hello")
     parser.add_argument("--tokens", type=int, default=3)
     parser.add_argument("--ram-capacity", type=int, default=2048)
@@ -159,7 +159,8 @@ def main():
         parser.error("--output must be a JSON file")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
-    e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=True, device="cuda",
+    e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
+        native_experts=args.native_experts, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:
         torch.cuda.synchronize()
@@ -167,7 +168,7 @@ def main():
         if not ids or len(ids) + args.tokens > 128:
             parser.error("use a nonempty prompt and at most 128 tokens total")
         frac = e.drive.miss_pool.cur_pcie_frac
-        report = dict(model=args.gguf.name, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+        report = dict(model=args.gguf.name, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                       prompt=args.prompt, prompt_ids=ids, tokens=args.tokens, slots=e.cache.slots,
                       ram_capacity=e.store.ram_capacity, threads=torch.get_num_threads(),
                       workers=e.drive.cpu_pool.n_workers, load_s=perf_counter()-start, runs=[])
@@ -176,6 +177,9 @@ def main():
                  ("gpu_misses", 1., True), ("cpu_misses", 0., True)]
         controls = [("control", frac, False), ("gpu_control", 1., False),
                     ("cpu_control", 0., False)]
+        if args.native_experts:
+            cases = cases[:2]
+            controls = [("gpu_control", 1., False)]
         for i in range(args.controls):
             cases.extend(controls[i % 3:] + controls[:i % 3])
         for name, share, traced in cases:

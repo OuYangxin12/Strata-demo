@@ -14,9 +14,12 @@ Mirrors Strata's `ExpertCache` (`engine/include/strata/core/expert_cache.hpp`):
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from strata_edu.storage.native_experts import NativeLayout
 
 from strata_edu.cache.profile import rank_learned_profile, write_expert_profile
 from strata_edu.quant.q4 import ExpertBlobLayout
@@ -55,7 +58,7 @@ class ExpertCache:
         n_slots: int,
         n_layers: int,
         n_experts: int,
-        layout: ExpertBlobLayout,
+        layout: ExpertBlobLayout | NativeLayout,
         device: torch.device | str = "cpu",
         heat_decay: float = 0.995,
     ):
@@ -116,7 +119,7 @@ class ExpertCache:
         if old is not None:
             self._slot_of[old[0]][old[1]] = NOT_RESIDENT
         blob = store.get_blob(layer, expert)
-        self._slot_view(slot).copy_(blob, non_blocking=False)
+        self._slot_view(slot)[:blob.numel()].copy_(blob, non_blocking=False)
         self._owner_of[slot] = (layer, expert)
         self._slot_of[layer][expert] = slot
 
@@ -302,12 +305,14 @@ class ExpertCache:
             host_blob = store.get_blob(in_l, in_e)
             event: Optional[torch.cuda.Event] = None
             if self._copy_stream is not None:
+                # Wait for any previous read of the evicted slot before replacing it.
+                self._copy_stream.wait_stream(torch.cuda.current_stream(self.device))
                 with torch.cuda.stream(self._copy_stream):
-                    self._slot_view(target_slot).copy_(host_blob, non_blocking=True)
+                    self._slot_view(target_slot)[:host_blob.numel()].copy_(host_blob, non_blocking=True)
                     event = torch.cuda.Event()
                     event.record(self._copy_stream)
             else:
-                self._slot_view(target_slot).copy_(host_blob, non_blocking=False)
+                self._slot_view(target_slot)[:host_blob.numel()].copy_(host_blob, non_blocking=False)
 
             self._pending_swaps.append(
                 _PendingSwap(slot=target_slot, incoming=(in_l, in_e), evicted=evicted_owner, event=event)

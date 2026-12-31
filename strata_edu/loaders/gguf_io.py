@@ -111,8 +111,7 @@ def _scale_min_k4(sc: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     return s.reshape(n, 8), mn.reshape(n, 8)
 
 
-def _try_strata_quants_dequant(raw_u8: np.ndarray, type_name: str) -> Optional[np.ndarray]:
-    """Optional bridge to Strata's `strata_quants.py` for exotic IQ2_XS/IQ3_XXS/IQ4_XS grids."""
+def strata_quant_tables():
     candidates: List[Path] = []
     env_dir = os.environ.get("STRATA_TOOLS_DIR")
     if env_dir:
@@ -125,9 +124,14 @@ def _try_strata_quants_dequant(raw_u8: np.ndarray, type_name: str) -> Optional[n
         if (cand / "strata_quants.py").exists():
             if str(cand) not in sys.path:
                 sys.path.insert(0, str(cand))
-            mod = importlib.import_module("strata_quants")
-            return mod.dequantize(raw_u8, type_name).astype(np.float32, copy=False)
+            return importlib.import_module("strata_quants")
     return None
+
+
+def _try_strata_quants_dequant(raw_u8: np.ndarray, type_name: str) -> Optional[np.ndarray]:
+    """Optional bridge to Strata's `strata_quants.py` for exotic IQ2_XS/IQ3_XXS/IQ4_XS grids."""
+    mod = strata_quant_tables()
+    return None if mod is None else mod.dequantize(raw_u8, type_name).astype(np.float32, copy=False)
 
 
 def dequantize_ggml(raw_bytes: bytes | bytearray | memoryview, type_name: str, shape: Tuple[int, ...]) -> torch.Tensor:

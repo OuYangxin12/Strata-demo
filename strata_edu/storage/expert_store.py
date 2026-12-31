@@ -16,9 +16,12 @@ import struct
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import TYPE_CHECKING, Dict, Optional, Tuple
 
 import torch
+
+if TYPE_CHECKING:
+    from strata_edu.storage.native_experts import NativeLayout
 
 from strata_edu.quant.q4 import ExpertBlobLayout
 
@@ -79,7 +82,7 @@ class ExpertStore:
         self,
         n_layers: int,
         n_experts: int,
-        layout: ExpertBlobLayout,
+        layout: ExpertBlobLayout | NativeLayout,
         pack_path: Optional[str | os.PathLike[str]] = None,
         in_memory_experts: Optional[Dict[Tuple[int, int], torch.Tensor]] = None,
         ram_capacity: Optional[int] = None,
@@ -97,6 +100,8 @@ class ExpertStore:
         self._mm: Optional[mmap.mmap] = None
 
         if self._pack_path is not None:
+            if not isinstance(layout, ExpertBlobLayout):
+                raise ValueError("STRK requires Q4 layout")
             self._open_pack(self._pack_path)
 
         # Tier 1 Host RAM cache:

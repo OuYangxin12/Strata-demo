@@ -22,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
+
 from strata_edu.cache.expert_cache import NOT_RESIDENT, ExpertCache
 from strata_edu.kernels.ops import BackendKind, moe_cached_expert
 from strata_edu.quant.q4 import ExpertBlobLayout
@@ -34,6 +35,7 @@ from strata_edu.runtime.cpu_moe_pool import (
     plan_cpu_moe_activation,
 )
 from strata_edu.storage.expert_store import ExpertStore
+from strata_edu.storage.native_experts import NativeLayout
 
 
 @dataclass
@@ -57,7 +59,7 @@ class MoEDrive:
         self,
         cache: ExpertCache,
         store: ExpertStore,
-        layout: ExpertBlobLayout,
+        layout: ExpertBlobLayout | NativeLayout,
         device: torch.device | str = "cpu",
         backend: BackendKind = "auto",
         staging_cap: int = 16,
@@ -66,6 +68,15 @@ class MoEDrive:
         explicit_pcie_frac: Optional[float] = None,
         deterministic: bool = False,
     ):
+        self.native = None
+        if isinstance(layout, NativeLayout):
+            from strata_edu.kernels.native_gguf import NativeKernels
+            from strata_edu.loaders.gguf_io import strata_quant_tables
+            tables = strata_quant_tables()
+            if tables is None:
+                raise RuntimeError("Set STRATA_TOOLS_DIR to the Strata terminal/tools directory")
+            self.native = NativeKernels(device, tables)
+            explicit_pcie_frac = 1.0
         self.cache = cache
         self.store = store
         self.layout = layout
@@ -117,6 +128,13 @@ class MoEDrive:
         self._win_cpu_ms: float = 0.0
         self._win_cpu_jobs: int = 0
         self._win_total_misses: int = 0
+
+    def _run_expert(self, x, arena, slot, layer):
+        if self.native is None:
+            return moe_cached_expert(x, arena, slot, self.layout, backend=self.backend)
+        fmt = self.layout.layers[layer]
+        start = slot * self.layout.slot_stride
+        return self.native.expert(x, arena[start:start + fmt.nbytes], fmt)
 
     def _stage_blob(self, dst: torch.Tensor, host_blob: torch.Tensor) -> None:
         dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
@@ -234,7 +252,7 @@ class MoEDrive:
         for eid, slot in hit_list:
             rows = [r for (r, _) in expert_to_refs[eid]]
             x_sub = x_norm[rows]
-            y_sub = moe_cached_expert(x_sub, self.cache.arena, slot, self.layout, backend=self.backend)
+            y_sub = self._run_expert(x_sub, self.cache.arena, slot, layer_idx)
             _scatter_add(eid, y_sub)
 
         # ------------------------------------------------------------------
@@ -246,15 +264,13 @@ class MoEDrive:
                 chunk = pcie_eids[chunk_start : chunk_start + self.staging_cap]
                 for stage_slot, eid in enumerate(chunk):
                     host_blob = self.store.get_blob(layer_idx, eid)
-                    dst = self.staging_arena[stage_slot * stride : (stage_slot + 1) * stride]
+                    dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
                     self._stage_blob(dst, host_blob)
-                    self.stats.pcie_bytes_total += stride
+                    self.stats.pcie_bytes_total += host_blob.numel()
                 for stage_slot, eid in enumerate(chunk):
                     rows = [r for (r, _) in expert_to_refs[eid]]
                     x_sub = x_norm[rows]
-                    y_sub = moe_cached_expert(
-                        x_sub, self.staging_arena, stage_slot, self.layout, backend=self.backend
-                    )
+                    y_sub = self._run_expert(x_sub, self.staging_arena, stage_slot, layer_idx)
                     self.stats.pcie_miss_calls += len(rows)
                     _scatter_add(eid, y_sub)
 

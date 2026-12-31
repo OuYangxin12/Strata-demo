@@ -1,0 +1,77 @@
+"""Native GGUF regression tests. Set STRATA_TEST_GGUF to enable real-weight parity."""
+import os
+from types import SimpleNamespace
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from strata_edu.kernels.ops import is_triton_usable
+from strata_edu.loaders.gguf_io import GGUFTensorInfo, ShardedGGUFReader, strata_quant_tables
+from strata_edu.loaders.qwen38_gguf import parse_qwen38_gguf_config
+from strata_edu.storage.native_experts import NativeExpertStore, NativeLayout
+
+
+def test_native_storage_without_conversion(monkeypatch):
+    import strata_edu.storage.native_experts as module
+
+    cfg = SimpleNamespace(hidden_dim=256, moe_inter_dim=64, n_layers=2, n_experts=2)
+    owners = {}
+    for layer, kind in enumerate(("IQ2_S", "IQ1_M")):
+        for part, role in enumerate(("gate", "up", "down")):
+            name = f"blk.{layer}.ffn_{role}_exps.weight"
+            shape = [64, 256, 2] if part == 2 else [256, 64, 2]
+            info = GGUFTensorInfo(name, shape, 0, "Q2_0" if part == 2 else kind, 2)
+            raw = b"abc" + b"".join(bytes([part + 3 * i]) * (info.nbytes // 2) for i in range(2))
+            owners[name] = SimpleNamespace(tensors={name: info}, data_start=1, _mm=raw)
+    reader = SimpleNamespace(_tensor_owner=owners, tensor_info=lambda n: owners[n].tensors[n],
+                             close=lambda: None)
+    monkeypatch.setattr(module, "ShardedGGUFReader", lambda path: reader)
+    layout = NativeLayout.inspect(reader, cfg)
+    with NativeExpertStore(None, cfg, layout, 1, False) as store:
+        blob = store.get_blob(1, 1)
+        offset = layout.layers[1].down_offset
+        assert blob.numel() == layout.layers[1].nbytes < layout.slot_stride
+        assert blob[[0, offset // 2, offset]].tolist() == [3, 4, 5]
+        assert store.get_blob(1, 1) is blob
+        store.get_blob(0, 0)
+        assert store.ram_resident_count == 1
+        assert store.stats.ram_hits == 1 and store.stats.disk_reads == 2
+        with pytest.raises(IndexError):
+            store.get_blob(0, 2)
+    reader.tensor_info("blk.0.ffn_gate_exps.weight").type_name = "Q4_0"
+    with pytest.raises(ValueError, match="Unsupported"):
+        NativeLayout.inspect(reader, cfg)
+
+
+@pytest.mark.skipif(not os.getenv("STRATA_TEST_GGUF") or not is_triton_usable("cuda"),
+                    reason="Requires STRATA_TEST_GGUF, CUDA and Triton")
+def test_native_real_expert_parity():
+    from strata_edu.kernels.native_gguf import NativeKernels
+
+    path = os.environ["STRATA_TEST_GGUF"]
+    kernels = NativeKernels("cuda", strata_quant_tables())
+    with ShardedGGUFReader(path) as reader:
+        cfg = parse_qwen38_gguf_config(reader.metadata)
+        layout = NativeLayout.inspect(reader, cfg)
+        seen = set()
+        gen = torch.Generator().manual_seed(42)
+        with NativeExpertStore(path, cfg, layout, 2, True) as store:
+            for layer, fmt in enumerate(layout.layers):
+                if fmt.kind in seen:
+                    continue
+                seen.add(fmt.kind)
+                for eid in (0, cfg.n_experts - 1):
+                    blob = store.get_blob(layer, eid).cuda()
+                    gate, up, down = [reader.read_3d_slice_f32(
+                        f"blk.{layer}.ffn_{role}_exps.weight", eid).cuda()
+                        for role in ("gate", "up", "down")]
+                    x = torch.randn(3, cfg.hidden_dim, generator=gen).half().cuda()
+                    gu = kernels.linear(x, blob[:fmt.down_offset], fmt.kind, fmt.inter * 2)
+                    ref = x.float() @ torch.cat([gate, up]).T
+                    torch.testing.assert_close(gu, ref, atol=1e-4, rtol=1e-4)
+                    a, b = ref.chunk(2, -1)
+                    expected = (F.silu(a) * b) @ down.T
+                    actual = kernels.expert(x, blob, fmt)
+                    torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
+            assert seen == {"IQ1_M", "IQ2_S", "IQ2_XXS"}
