@@ -262,15 +262,22 @@ class MoEDrive:
             stride = self.layout.slot_stride
             for chunk_start in range(0, len(pcie_eids), self.staging_cap):
                 chunk = pcie_eids[chunk_start : chunk_start + self.staging_cap]
+                destinations = []
                 for stage_slot, eid in enumerate(chunk):
                     host_blob = self.store.get_blob(layer_idx, eid)
-                    dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
-                    self._stage_blob(dst, host_blob)
+                    slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob)
+                    if slot == NOT_RESIDENT:
+                        dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
+                        self._stage_blob(dst, host_blob)
+                        destinations.append((self.staging_arena, stage_slot))
+                    else:
+                        destinations.append((self.cache.arena, slot))
                     self.stats.pcie_bytes_total += host_blob.numel()
                 for stage_slot, eid in enumerate(chunk):
                     rows = [r for (r, _) in expert_to_refs[eid]]
                     x_sub = x_norm[rows]
-                    y_sub = self._run_expert(x_sub, self.staging_arena, stage_slot, layer_idx)
+                    arena, slot = destinations[stage_slot]
+                    y_sub = self._run_expert(x_sub, arena, slot, layer_idx)
                     self.stats.pcie_miss_calls += len(rows)
                     _scatter_add(eid, y_sub)
 

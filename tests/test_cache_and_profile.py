@@ -98,3 +98,24 @@ def test_expert_cache_online_heat_adapt_swap(tmp_path: Path):
     assert slots == 4
     assert (1, 2) in ranked[:4]
     store.close()
+
+
+def test_demand_cache_respects_warmup_loans_and_fallback():
+    layout, store = _make_store()
+    cache = ExpertCache(3, 2, 6, layout)
+    cache.fill_on_miss = True
+    cache.warmup_from_profile([(1, 2)], store)
+    cache.lend_slots(1)
+
+    def admit(eid):
+        return cache.admit(0, eid, store.get_blob(0, eid), torch.Tensor.copy_)
+
+    assert admit(3) == 1
+    assert admit(4) == NOT_RESIDENT
+    cache.return_slots(store)
+    assert admit(4) == 2
+    assert admit(5) == NOT_RESIDENT
+    assert cache.admissions == 2
+    assert cache.slot_of(1, 2) == 0
+    assert torch.equal(cache._slot_view(2), store.get_blob(0, 4))
+    assert cache.resident_count == 3

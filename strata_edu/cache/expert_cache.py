@@ -62,6 +62,9 @@ class ExpertCache:
         device: torch.device | str = "cpu",
         heat_decay: float = 0.995,
     ):
+        self.fill_on_miss = False
+        self._fill_cursor = 0
+        self.admissions = 0
         self.full_slots = max(0, int(n_slots))
         self.live_slots = self.full_slots
         self.n_layers = n_layers
@@ -113,6 +116,22 @@ class ExpertCache:
     def _slot_view(self, slot: int) -> torch.Tensor:
         start = slot * self.layout.slot_stride
         return self.arena[start : start + self.layout.slot_stride]
+
+    def admit(self, layer, expert, blob, copy):
+        """Fill a free slot on the compute stream. Never overwrite a live or borrowed slot."""
+        if not self.fill_on_miss:
+            return NOT_RESIDENT
+        while self._fill_cursor < self.live_slots and self._owner_of[self._fill_cursor] is not None:
+            self._fill_cursor += 1
+        slot = self._fill_cursor
+        if slot >= self.live_slots or self._pending_swaps:
+            return NOT_RESIDENT
+        copy(self._slot_view(slot)[:blob.numel()], blob)
+        self._owner_of[slot] = (layer, expert)
+        self._slot_of[layer][expert] = slot
+        self._fill_cursor += 1
+        self.admissions += 1
+        return slot
 
     def _load_slot_sync(self, slot: int, layer: int, expert: int, store: ExpertStore) -> None:
         old = self._owner_of[slot]
@@ -250,6 +269,8 @@ class ExpertCache:
         Returns the number of new swaps scheduled this tick.
         """
         self.apply_pending_swaps(block=False)
+        if self.fill_on_miss and self._fill_cursor < self.live_slots:
+            return 0
         if self.live_slots == 0 or max_swaps <= 0:
             return 0
 

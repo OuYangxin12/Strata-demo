@@ -56,13 +56,15 @@
 # 加载真实 Qwen3.8-Flash-Next GGUF（自动发现多分片；若为 IQ2_XS 请先将 Strata 仓置于同级目录或设 STRATA_TOOLS_DIR）
 .\.venv\Scripts\python.exe examples\run_model.py `
   --qwen38-gguf D:\models\Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf `
-  --native-experts --vram-slots 8 --ram-capacity 2048 --max-seq-len 128 `
+  --native-experts --vram-cache-mib 4608 --ram-capacity 2048 --ram-reserve-mib 4096 --max-seq-len 128 `
   --device cuda --backend triton --prompt "Hello" --no-spec --max-new 2
 ```
 
 `--native-experts`（Python 接口 `StrataEngine.from_qwen38_gguf(..., native_experts=True)`）要求 CUDA、Triton 和同级 Strata 的量化表。支持每层 Gate/Up 同为 IQ2_S、IQ2_XXS 或 IQ1_M，Down 为 Q2_0。专家按需从原始分片读入有界锁页内存缓存。显存未命中的专家全部上传 GPU 计算，跳过 Q4 转换。该选项不能与 `--pack-cache` 或 `--lazy-experts` 混用。详见[性能验证](docs/PROFILING.md)。
 
 `--lazy-experts` 适合短提示加载自检。它按需将 GGUF 专家转换成 Q4，跳过整包 STRK 构建，缓存未命中时推理较慢。省略两种专家模式选项会恢复全量转换，大模型请显式限制显存和内存槽位。
+
+显存缓存按实际路由填充，显存紧张时可调小 `--vram-cache-mib`。普通内存缓冲在热缓存淘汰后按需使用，`--ram-reserve-mib 0` 可关闭。两项预算都只限制对应的缓存。
 
 旧版从 Q2_0 权重生成的 STRK 包使用了错误的零点。若使用过旧版全量转换，请通过 `--pack-cache` 指定新的文件名重新生成，或使用 `--lazy-experts` 跳过旧缓存。含 PLE 的模型推理时会按需读取原始 GGUF 分片，请保留所有分片。
 

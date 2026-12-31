@@ -62,7 +62,7 @@ class Trace:
         watch(stack, Future, "result", "cpu_join")
         watch(stack, e.drive, "_stage_blob", "h2d", True)
         watch(stack, e.drive, "_run_expert",
-              lambda x, arena, *args, **kw: "gpu_hit" if arena is e.cache.arena else "gpu_miss", True)
+              lambda x, arena, *args, **kw: "gpu_resident" if arena is e.cache.arena else "gpu_miss", True)
         if hasattr(e.model, "qwen_ple"):
             watch(stack, e.model.qwen_ple, "forward", "ple")
         for block in e.model.layers:
@@ -149,21 +149,27 @@ def main():
     parser.add_argument("--tokens", type=int, default=3)
     parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
     parser.add_argument("--ram-capacity", type=int, default=2048)
-    parser.add_argument("--vram-slots", type=int, default=8)
+    vram = parser.add_mutually_exclusive_group()
+    vram.add_argument("--vram-slots", type=int)
+    vram.add_argument("--vram-cache-mib", type=int, help="Fill native GPU slots on demand within this MiB budget")
     parser.add_argument("--output", type=Path, default=Path("expert-profile.json"))
     parser.add_argument("--controls", type=int, default=1,
                         help="Uninstrumented repeats per miss policy")
     args = parser.parse_args()
+    if args.vram_cache_mib is not None and (not args.native_experts or args.vram_cache_mib <= 0):
+        parser.error("--vram-cache-mib requires native experts and a positive size")
     if args.ram_reserve_mib < 0 or (args.ram_reserve_mib and not args.native_experts):
         parser.error("--ram-reserve-mib requires native experts and a nonnegative size")
-    if min(args.tokens, args.ram_capacity, args.vram_slots, args.controls) < 1:
+    if args.vram_slots is None and args.vram_cache_mib is None:
+        args.vram_slots = 8
+    if min(args.tokens, args.ram_capacity, args.vram_slots if args.vram_slots is not None else 1, args.controls) < 1:
         parser.error("tokens and capacities must be positive")
     if args.output.suffix.lower() != ".json":
         parser.error("--output must be a JSON file")
     args.output.parent.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
     e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
-        native_experts=args.native_experts, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
+        native_experts=args.native_experts, vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:
         torch.cuda.synchronize()
@@ -171,7 +177,7 @@ def main():
         if not ids or len(ids) + args.tokens > 128:
             parser.error("use a nonempty prompt and at most 128 tokens total")
         frac = e.drive.miss_pool.cur_pcie_frac
-        report = dict(model=args.gguf.name, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+        report = dict(model=args.gguf.name, vram_cache_mib=args.vram_cache_mib, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                       prompt=args.prompt, prompt_ids=ids, tokens=args.tokens, slots=e.cache.slots,
                       ram_capacity=e.store.ram_capacity, threads=torch.get_num_threads(),
                       workers=e.drive.cpu_pool.n_workers, load_s=perf_counter()-start, runs=[])
@@ -189,6 +195,7 @@ def main():
             row = run(e, ids, args.tokens, name, share, traced)
             if args.native_experts:
                 row["reserve"] = e.store.reserve_stats()
+            row["gpu_cache"] = e.telemetry()["tier0_vram_cache"]
             row["summary"] = summarize(row)
             row["same_tokens"] = not report["runs"] or row["tokens"] == report["runs"][0]["tokens"]
             report["runs"].append(row)

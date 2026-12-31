@@ -72,3 +72,15 @@ $env:STRATA_TEST_GGUF = $model
 `--native-experts --ram-capacity 2048 --ram-reserve-mib 4096` 允许热缓存淘汰的专家在普通内存另驻留最多 4096 MiB。按实际字节数执行 LRU 淘汰，命中时晋升回锁页区。该预算不包含热缓存、PyTorch 分配器及模型其他部分，默认 0 关闭。报告中 reserve_hits 为累计值，ram_hits 包括两级命中。
 
 [真实模型结果](profile_ram_4090d.json) 使用 8 个显存槽、上述内存配置、提示 The capital of France is 和 16 个新 token。首次请求读取 2930 个专家，额外驻留 890 个（约 1.19 GiB）。第二轮普通内存命中 2251 次，GGUF 专家读取为零。两次关闭探针的重复请求解码中位数为 2.80 tok/s。
+
+## 按需填充 GPU 缓存
+
+```powershell
+.\.venv\Scripts\python.exe examples/profile_experts.py $model --native-experts --ram-capacity 2048 --ram-reserve-mib 4096 --vram-cache-mib 4608 --prompt "The capital of France is" --tokens 16 --controls 2 --output .venv/vram.json
+```
+
+`--vram-cache-mib` 与 `--vram-slots` 二选一。前者只用于原生 GPU 模式，在加载常驻权重后以当前可用显存减去 2 GiB 为预算上限，再按最大专家字节数向下取整。余量不足时槽数可降至零，仍需额外空间运行模型。已有 STRP 排名优先，其余空槽在首次路由时直接写入，填满后沿用临时区和原有热度交换策略。后者保留固定槽数和原预热方式。
+
+[对照报告](profile_vram_4090d.json) 与上节 8 槽 RAM 实验同提示、相同 16 个输出 token。实配 3199 槽，第一轮实际装入 2928 个专家，第二轮另装入 28 个。关闭探针后重复请求两次，显存命中率均为 100%，没有专家上传。解码中位数 4.05 tok/s，相对 8 槽的 2.80 tok/s 提高约 45%。首次请求含探针，解码 2.15 tok/s，命中率 63.4%。此短序列能够完全驻留，不能外推到长对话。
+
+报告的 summary 是本轮统计，gpu_cache 是累计快照。历史计时字段 gpu_hit（新版名 gpu_resident）记录使用常驻区执行的算子，包括首次写入；判断实际命中应看 summary.vram_hit_pct。未访问主机缓存时 ram_hit_pct 显示 0。staging_mib 包含直接写入常驻槽的上传量。

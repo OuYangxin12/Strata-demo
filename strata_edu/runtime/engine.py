@@ -118,9 +118,14 @@ class StrataEngine:
         deterministic: bool,
         eos_token_id: Optional[int],
         tokenizer: Optional[TokenizerLike],
+        vram_cache_mib: Optional[int] = None,
     ) -> "StrataEngine":
         total = cfg.total_expert_pairs
         n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
+        if vram_cache_mib is not None:
+            free, _ = torch.cuda.mem_get_info(dev)
+            budget = min(vram_cache_mib * 2**20, max(0, free - 2 * 2**30))
+            n_slots = min(total, budget // store.layout.slot_stride)
         cache = ExpertCache(
             n_slots=n_slots,
             n_layers=cfg.n_layers,
@@ -128,10 +133,11 @@ class StrataEngine:
             layout=store.layout,
             device=dev,
         )
+        cache.fill_on_miss = vram_cache_mib is not None
         if profile_path is not None and Path(profile_path).exists():
             ranked, _ = read_expert_profile(profile_path, cfg.n_layers, cfg.n_experts)
             cache.warmup_from_profile(ranked, store)
-        elif n_slots > 0:
+        elif n_slots > 0 and not cache.fill_on_miss:
             cache.warmup_default(store)
 
         drive = MoEDrive(
@@ -222,9 +228,12 @@ class StrataEngine:
         lazy_experts: bool = False,
         native_experts: bool = False,
         ram_reserve_mib: int = 0,
+        vram_cache_mib: Optional[int] = None,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
+        if vram_cache_mib is not None and (not native_experts or vram_slots is not None or vram_cache_mib <= 0):
+            raise ValueError("Use a positive vram_cache_mib with native experts instead of vram_slots")
         if native_experts:
             if lazy_experts:
                 raise ValueError("Choose either native GGUF or lazy Q4 experts")
@@ -256,6 +265,7 @@ class StrataEngine:
             model=model,
             store=store,
             dev=dev,
+            vram_cache_mib=vram_cache_mib,
             vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
             backend=backend,
@@ -564,6 +574,7 @@ class StrataEngine:
                 "resident": self.cache.resident_count,
                 "pool_frac": round(self.cache.pool_frac, 4),
                 "arena_bytes": self.cache.arena_bytes,
+                "admissions": self.cache.admissions,
                 "hits": self.cache.stats.hits,
                 "misses": self.cache.stats.misses,
                 "hit_rate": round(self.cache.stats.hit_rate, 4),
