@@ -80,7 +80,7 @@ class SessionState:
 
         n_qsa = max(1, cfg.n_qsa_layers)
         n_gdn = max(1, cfg.n_gdn_layers)
-        gdn_dim = cfg.gdn_heads * cfg.gdn_head_dim
+        gdn_conv_ch = cfg.gdn_conv_channels
 
         # INT8 KV cache for QSA layers
         self.qsa_k_i8 = torch.zeros(
@@ -101,7 +101,7 @@ class SessionState:
             (n_gdn, cfg.gdn_heads, cfg.gdn_head_dim, cfg.gdn_head_dim), dtype=torch.float32, device=self.device
         )
         self.gdn_conv_hist = torch.zeros(
-            (n_gdn, max(1, cfg.gdn_conv_kernel - 1), gdn_dim), dtype=torch.float32, device=self.device
+            (n_gdn, max(1, cfg.gdn_conv_kernel - 1), gdn_conv_ch), dtype=torch.float32, device=self.device
         )
 
         self.ple_prev: Tuple[int, int] = (-1, -1)

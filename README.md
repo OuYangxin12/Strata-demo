@@ -25,6 +25,9 @@
    - 支持多轮对话前缀复用（`SessionState` Checkpoint 快照）
 6. **5 个教学级 Triton GPU 内核（适配 Windows 11 `triton-windows` + 4090D）**
    - `rmsnorm_triton`、`q4_linear_triton`、`moe_cached_expert_triton`（直读 VRAM 槽位池融合 Gate/Up SwiGLU）、`int8_kv_attention_triton`（Online Softmax INT8 KV 解码注意力）、`gdn_recurrent_step_triton`（DeltaNet 单步循环更新）
+7. **两套真实模型加载器（共用同一套 Strata 三级存储与 Triton 推理引擎）**
+   - **版本 1：HuggingFace 开源小 MoE（`.safetensors`）**：支持 `Qwen3-MoE`（如 Qwen3-30B-A3B）、`Qwen2-MoE`（如 Qwen1.5-MoE-A2.7B）、`OLMoE`（如 OLMoE-1B-7B），内置零依赖 mmap Safetensors 分片读取器 + 逐层流式量化打包 `STRK` + `AutoTokenizer`/`tokenizers` 适配器
+   - **版本 2：Qwen3.8-Flash-Next GGUF（单分片 / 多分片 `.gguf`）**：内置零依赖 GGUF v3 读取器与反量化器（支持 `F32/F16/BF16/Q4_0/Q8_0/Q2_K..Q6_K/Q2_0`，并可自动桥接相邻 `Strata/terminal/tools/strata_quants.py` 解码 `IQ2_XS/IQ3_XXS/IQ4_XS`），精确还原 **4 路 Hyper-Connection 门控残差（`gr_read`/`gr_write`）+ 精确 GDN（`conv->silu->split` + `softplus*ssm_a` + `ssm_norm*sigmoid(z)`）+ 门控部分 RoPE QSA + 门控共享专家 + GGUF 内嵌词表 Tokenizer**
 
 详细架构图与模块对照请阅读：[docs/DESIGN.md](docs/DESIGN.md)。
 
@@ -41,8 +44,20 @@
 # 运行完整 6 阶段教学演示（三级存储 -> Profile 预热 -> 借槽 Prefill -> 在线换入 -> 投机解码 -> 前缀复用）
 .\.venv\Scripts\python.exe examples\demo_walkthrough.py --device cuda --backend triton
 
-# 单独运行 5 个 Triton 内核 vs PyTorch 基准校验
-.\.venv\Scripts\python.exe examples\bench_win11_4090d.py
+# 离线自检两种真实模型加载器（生成极小真实 HF safetensors + Qwen3.8 GGUF 并分别加载推理）
+.\.venv\Scripts\python.exe examples\run_model.py --self-demo --device cuda --backend triton
+
+# 加载真实 HuggingFace 小 MoE（如 OLMoE-1B-7B / Qwen1.5-MoE-A2.7B / Qwen3-30B-A3B）
+.\.venv\Scripts\python.exe examples\run_model.py `
+  --hf-moe D:\models\OLMoE-1B-7B `
+  --vram-slots 512 --device cuda --backend triton `
+  --prompt "Explain hierarchical MoE caching:" --max-new 64
+
+# 加载真实 Qwen3.8-Flash-Next GGUF（自动发现多分片；若为 IQ2_XS 请先将 Strata 仓置于同级目录或设 STRATA_TOOLS_DIR）
+.\.venv\Scripts\python.exe examples\run_model.py `
+  --qwen38-gguf D:\models\Qwen3.8-Flash-Next-IQ2_XS-00001-of-00002.gguf `
+  --vram-slots 4096 --device cuda --backend triton `
+  --prompt "Hello Qwen3.8!" --max-new 64
 ```
 
 ### 2. Linux / 纯 CPU 环境开发与验证
@@ -53,18 +68,22 @@ uv pip install --python .venv/bin/python torch --index-url https://download.pyto
 uv pip install --python .venv/bin/python pytest numpy
 uv pip install --python .venv/bin/python -e .
 
-# 运行全量单元测试
+# 运行全量单元测试（含 HF Small-MoE 与 Qwen3.8 GGUF 数值对齐测试）
 .venv/bin/pytest
 
-# 运行教学全流程演示
+# 运行教学全流程演示 & 双加载器离线自检
 .venv/bin/python examples/demo_walkthrough.py
+.venv/bin/python examples/run_model.py --self-demo
 ```
 
-### 3. 启动服务接口
+### 3. 启动服务接口（支持合成模型 / HF 小 MoE / Qwen3.8 GGUF）
 
 ```bash
 # 方式 A：OpenAI 兼容 HTTP API (/health, /v1/telemetry, /v1/chat/completions)
 .venv/bin/python -m strata_edu.serve.http_server --preset teaching --port 8080
+# 或加载真实权重：
+# .venv/bin/python -m strata_edu.serve.http_server --hf-moe /path/to/OLMoE-1B-7B --port 8080
+# .venv/bin/python -m strata_edu.serve.http_server --qwen38-gguf /path/to/qwen38-00001-of-00002.gguf --port 8080
 
 # 方式 B：Strata 经典行协议 (READY / GEN / T / DONE / STOP / STATS / QUIT)
 .venv/bin/python -m strata_edu.serve.protocol --preset teaching

@@ -25,7 +25,7 @@ def create_http_server(
     host: str = "127.0.0.1",
     port: int = 8080,
 ) -> ThreadingHTTPServer:
-    tokenizer = ByteTokenizer(vocab_size=engine.cfg.vocab_size)
+    tokenizer = engine.tokenizer
 
     class StrataHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
@@ -123,19 +123,59 @@ def create_http_server(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Strata-Edu OpenAI-compatible HTTP server")
     parser.add_argument("--preset", choices=["tiny", "teaching", "demo_4090d"], default="teaching")
+    parser.add_argument("--hf-moe", default=None, help="Path to HuggingFace Small-MoE directory (Qwen3-MoE/Qwen2-MoE/OLMoE)")
+    parser.add_argument("--qwen38-gguf", default=None, help="Path to Qwen3.8-Flash-Next GGUF file (shard 1 or single file)")
+    parser.add_argument("--pack-cache", default=None, help="Optional cached STRK expert pack path")
+    parser.add_argument("--profile", default=None, help="Optional STRP expert routing profile path")
+    parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--device", default="auto")
     parser.add_argument("--backend", choices=["auto", "triton", "torch"], default="auto")
     parser.add_argument("--vram-slots", type=int, default=None)
+    parser.add_argument("--ram-capacity", type=int, default=None)
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
 
-    cfg = getattr(HybridMoEConfig, args.preset)()
-    engine = StrataEngine.from_synthetic(
-        cfg=cfg, vram_slots=args.vram_slots, device=args.device, backend=args.backend
-    )
+    if args.hf_moe:
+        engine = StrataEngine.from_hf_moe(
+            args.hf_moe,
+            pack_cache_path=args.pack_cache,
+            profile_path=args.profile,
+            vram_slots=args.vram_slots,
+            ram_capacity=args.ram_capacity,
+            max_seq_len=args.max_seq_len,
+            device=args.device,
+            backend=args.backend,
+            verbose=True,
+        )
+    elif args.qwen38_gguf:
+        engine = StrataEngine.from_qwen38_gguf(
+            args.qwen38_gguf,
+            pack_cache_path=args.pack_cache,
+            profile_path=args.profile,
+            vram_slots=args.vram_slots,
+            ram_capacity=args.ram_capacity,
+            max_seq_len=args.max_seq_len,
+            device=args.device,
+            backend=args.backend,
+            verbose=True,
+        )
+    else:
+        cfg = getattr(HybridMoEConfig, args.preset)()
+        engine = StrataEngine.from_synthetic(
+            cfg=cfg,
+            vram_slots=args.vram_slots,
+            ram_capacity=args.ram_capacity,
+            profile_path=args.profile,
+            device=args.device,
+            backend=args.backend,
+        )
+
     server = create_http_server(engine, host=args.host, port=args.port)
-    print(f"[Strata-Edu] Listening on http://{args.host}:{args.port} (device={engine.device}, backend={engine.backend})")
+    print(
+        f"[Strata-Edu] Listening on http://{args.host}:{args.port} "
+        f"(arch={engine.cfg.arch_family}, device={engine.device}, backend={engine.backend})"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

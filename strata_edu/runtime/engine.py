@@ -27,6 +27,8 @@ import torch
 from strata_edu.cache.expert_cache import ExpertCache
 from strata_edu.cache.profile import read_expert_profile
 from strata_edu.kernels.ops import BackendKind, TRITON_AVAILABLE, is_triton_usable
+from strata_edu.loaders.hf_moe import load_hf_moe_model_and_store
+from strata_edu.loaders.qwen38_gguf import load_qwen38_gguf_model_and_store
 from strata_edu.model.config import HybridMoEConfig
 from strata_edu.model.layers import HybridMoEDenseModel, build_synthetic_model_and_experts
 from strata_edu.runtime.cpu_moe_pool import CpuExpertsConfig
@@ -34,6 +36,12 @@ from strata_edu.runtime.decode_window import plan_commit, prefix_rows, stage_pre
 from strata_edu.runtime.moe_drive import MoEDrive
 from strata_edu.runtime.session import SessionState
 from strata_edu.runtime.verifier import Verifier
+from strata_edu.model.tokenizer import (
+    ByteTokenizer,
+    GGUFVocabTokenizer,
+    TokenizerLike,
+    load_hf_or_fallback_tokenizer,
+)
 from strata_edu.spec.suffix_drafter import SuffixDrafter
 from strata_edu.storage.expert_store import ExpertStore, write_expert_pack
 
@@ -76,6 +84,7 @@ class StrataEngine:
         device: torch.device | str = "cpu",
         backend: BackendKind = "auto",
         eos_token_id: Optional[int] = None,
+        tokenizer: Optional[TokenizerLike] = None,
     ):
         self.cfg = cfg
         self.device = torch.device(device)
@@ -87,9 +96,160 @@ class StrataEngine:
         self.verifier = Verifier(model=model, drive=drive, device=self.device, backend=backend)
         self.drafter = SuffixDrafter(min_match=2, max_match=8, max_draft=4)
         self.session = SessionState(cfg, max_seq_len=cfg.max_seq_len, device=self.device)
-        self.eos_token_id = eos_token_id
+        self.eos_token_id = eos_token_id if eos_token_id is not None else cfg.eos_token_id
+        self.tokenizer: TokenizerLike = (
+            tokenizer if tokenizer is not None else ByteTokenizer(vocab_size=max(260, cfg.vocab_size))
+        )
         self._lock = threading.Lock()
         self.requests_completed = 0
+
+    @classmethod
+    def _assemble(
+        cls,
+        cfg: HybridMoEConfig,
+        model: HybridMoEDenseModel,
+        store: ExpertStore,
+        dev: torch.device,
+        vram_slots: Optional[int],
+        profile_path: Optional[str | Path],
+        backend: BackendKind,
+        cpu_cfg: Optional[CpuExpertsConfig],
+        explicit_pcie_frac: Optional[float],
+        deterministic: bool,
+        eos_token_id: Optional[int],
+        tokenizer: Optional[TokenizerLike],
+    ) -> "StrataEngine":
+        total = cfg.total_expert_pairs
+        n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
+        cache = ExpertCache(
+            n_slots=n_slots,
+            n_layers=cfg.n_layers,
+            n_experts=cfg.n_experts,
+            layout=cfg.expert_layout,
+            device=dev,
+        )
+        if profile_path is not None and Path(profile_path).exists():
+            ranked, _ = read_expert_profile(profile_path, cfg.n_layers, cfg.n_experts)
+            cache.warmup_from_profile(ranked, store)
+        elif n_slots > 0:
+            cache.warmup_default(store)
+
+        drive = MoEDrive(
+            cache=cache,
+            store=store,
+            layout=cfg.expert_layout,
+            device=dev,
+            backend=backend,
+            cpu_cfg=cpu_cfg,
+            explicit_pcie_frac=explicit_pcie_frac,
+            deterministic=deterministic,
+        )
+        return cls(
+            cfg=cfg,
+            model=model,
+            store=store,
+            cache=cache,
+            drive=drive,
+            device=dev,
+            backend=backend,
+            eos_token_id=eos_token_id,
+            tokenizer=tokenizer,
+        )
+
+    @classmethod
+    def from_hf_moe(
+        cls,
+        model_dir: str | Path,
+        pack_cache_path: Optional[str | Path] = None,
+        profile_path: Optional[str | Path] = None,
+        vram_slots: Optional[int] = None,
+        ram_capacity: Optional[int] = None,
+        max_seq_len: Optional[int] = None,
+        device: str = "auto",
+        backend: BackendKind = "auto",
+        cpu_cfg: Optional[CpuExpertsConfig] = None,
+        explicit_pcie_frac: Optional[float] = None,
+        deterministic: bool = True,
+        verbose: bool = False,
+    ) -> "StrataEngine":
+        """Load a real HuggingFace Small-MoE checkpoint (`Qwen3-MoE`, `Qwen2-MoE`, `OLMoE`)."""
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
+        cfg, model, store = load_hf_moe_model_and_store(
+            model_dir=model_dir,
+            pack_cache_path=pack_cache_path,
+            max_seq_len=max_seq_len,
+            ram_capacity=ram_capacity,
+            device=dev,
+            pin_memory=(dev.type == "cuda"),
+            verbose=verbose,
+        )
+        tokenizer = load_hf_or_fallback_tokenizer(
+            model_dir,
+            vocab_size=cfg.vocab_size,
+            bos_token_id=cfg.bos_token_id,
+            eos_token_id=cfg.eos_token_id,
+        )
+        return cls._assemble(
+            cfg=cfg,
+            model=model,
+            store=store,
+            dev=dev,
+            vram_slots=vram_slots,
+            profile_path=profile_path,
+            backend=backend,
+            cpu_cfg=cpu_cfg,
+            explicit_pcie_frac=explicit_pcie_frac,
+            deterministic=deterministic,
+            eos_token_id=cfg.eos_token_id,
+            tokenizer=tokenizer,
+        )
+
+    @classmethod
+    def from_qwen38_gguf(
+        cls,
+        gguf_path: str | Path | Sequence[str | Path],
+        pack_cache_path: Optional[str | Path] = None,
+        profile_path: Optional[str | Path] = None,
+        vram_slots: Optional[int] = None,
+        ram_capacity: Optional[int] = None,
+        max_seq_len: Optional[int] = None,
+        device: str = "auto",
+        backend: BackendKind = "auto",
+        cpu_cfg: Optional[CpuExpertsConfig] = None,
+        explicit_pcie_frac: Optional[float] = None,
+        deterministic: bool = True,
+        verbose: bool = False,
+    ) -> "StrataEngine":
+        """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
+        dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
+        cfg, model, store, metadata = load_qwen38_gguf_model_and_store(
+            gguf_path=gguf_path,
+            pack_cache_path=pack_cache_path,
+            max_seq_len=max_seq_len,
+            ram_capacity=ram_capacity,
+            device=dev,
+            pin_memory=(dev.type == "cuda"),
+            verbose=verbose,
+        )
+        tokenizer: TokenizerLike = (
+            GGUFVocabTokenizer(metadata)
+            if metadata.get("tokenizer.ggml.tokens")
+            else ByteTokenizer(vocab_size=max(260, cfg.vocab_size))
+        )
+        return cls._assemble(
+            cfg=cfg,
+            model=model,
+            store=store,
+            dev=dev,
+            vram_slots=vram_slots,
+            profile_path=profile_path,
+            backend=backend,
+            cpu_cfg=cpu_cfg,
+            explicit_pcie_frac=explicit_pcie_frac,
+            deterministic=deterministic,
+            eos_token_id=cfg.eos_token_id,
+            tokenizer=tokenizer,
+        )
 
     @classmethod
     def from_synthetic(

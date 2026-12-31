@@ -17,6 +17,10 @@ dependencies = [
 dev = [
     "pytest>=8.0.0",
 ]
+hf-tokenizer = [
+    "tokenizers>=0.19.0",
+    "transformers>=4.46.0",
+]
 win11-triton = [
     "triton-windows>=3.1.0",
 ]
@@ -26,6 +30,7 @@ linux-triton = [
 
 [project.scripts]
 strata-edu-demo = "examples.demo_walkthrough:main"
+strata-edu-run = "examples.run_model:main"
 strata-edu-serve = "strata_edu.serve.http_server:main"
 strata-edu-proto = "strata_edu.serve.protocol:main"
 

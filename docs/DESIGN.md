@@ -151,7 +151,22 @@ flowchart TB
 
 ---
 
-## 6. 推荐学习阅读路径
+## 6. 两套真实模型加载器设计（HF Small-MoE & Qwen3.8-Flash-Next GGUF）
+
+为了让教学引擎不仅能跑合成权重，也能加载真实开源小 MoE 与 Qwen3.8-Flash-Next GGUF，`strata_edu/loaders/` 提供了两套原生流式加载器，两者在加载完成后**共享同一套 `ExpertStore` + `ExpertCache` + `MoEDrive` + Triton 内核 + `Verifier`**：
+
+| 维度 | 版本 1：HF Small-MoE (`hf_moe.py`) | 版本 2：Qwen3.8-Flash-Next GGUF (`qwen38_gguf.py`) |
+|---|---|---|
+| 支持模型 | `Qwen3-MoE`（Qwen3-30B-A3B）、`Qwen2-MoE`（Qwen1.5-MoE-A2.7B）、`OLMoE`（OLMoE-1B-7B） | `Qwen3.8-Flash-Next`（`qwen4exp` 单分片/多分片 GGUF v3） |
+| 文件解析 | 零依赖 mmap `ShardedSafetensorsReader`（支持单文件与 `index.json` 多分片） | 零依赖 mmap `ShardedGGUFReader`（自动发现 `*-00001-of-0000N.gguf`） |
+| 残差与层结构 | 全层标准 GQA（NEOX 半分 RoPE、可选 Q/K RMSNorm、可选 QKV bias）+ 标准 Pre-Norm 残差 | 4 路 Hyper-Connection 门控残差（`gr_read`/`gr_write`）+ 3:1 精确 GDN（`conv->silu->split`、`softplus*ssm_a`、`ssm_norm*sigmoid(z)`）+ 门控部分 RoPE QSA |
+| 路由专家流式打包 | 逐层读取 `mlp.experts.{e}.{gate,up,down}_proj` → 量化为 Q4_0 `STRK` 缓存文件 | 按 3D 切片 `read_3d_slice_f32` 逐专家读取 `blk.L.ffn_*_exps.weight` → 重打包为 Q4_0 `STRK`（避免爆内存） |
+| 量化格式支持 | `F32 / F16 / BF16` | 内置 `F32/F16/BF16/Q4_0/Q4_1/Q5_0/Q8_0/Q2_K..Q6_K/Q2_0`，遇到 `IQ2_XS/IQ3_XXS/IQ4_XS` 自动桥接 `STRATA_TOOLS_DIR` 或同级 `../Strata/terminal/tools/strata_quants.py` |
+| Tokenizer | `HFTokenizerAdapter`（优先 `transformers.AutoTokenizer`，次选 `tokenizers`） | 零依赖 `GGUFVocabTokenizer`（直接解析 GGUF 内嵌 `tokenizer.ggml.tokens` 与 BPE `merges`） |
+
+---
+
+## 7. 推荐学习阅读路径
 
 1. **先看模型与量化**：`strata_edu/model/config.py` → `strata_edu/quant/q4.py` → `strata_edu/model/layers.py`
 2. **再看三级存储与显存缓存**：`strata_edu/storage/expert_store.py` → `strata_edu/cache/profile.py` → `strata_edu/cache/expert_cache.py`

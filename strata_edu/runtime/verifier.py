@@ -106,9 +106,23 @@ class Verifier:
         pending_gdn: Dict[int, GDNStepSnapshots] = {}
         self.drive.begin_window()
 
+        # Qwen3.8 Hyper-Connection uses a stack of `hc` streams R[W, hc, D]; standard uses x[W, D]
+        R: Optional[torch.Tensor] = (
+            x.unsqueeze(1).expand(W, cfg.hc_count, cfg.hidden_dim).clone()
+            if cfg.has_hyper_connections
+            else None
+        )
+
         for layer_idx, block in enumerate(self.model.layers):
-            # 1. Sequence mixer (GDN or QSA)
-            h1 = rmsnorm(x, block.norm1, eps=cfg.rms_norm_eps, backend=self.backend)
+            # 1. Pre-mixer norm / Hyper-Connection read
+            if R is not None and block.hc_attn is not None:
+                h1, inj1 = block.hc_attn.read(R)
+            else:
+                assert block.norm1 is not None
+                h1 = rmsnorm(x, block.norm1, eps=cfg.rms_norm_eps, backend=self.backend)
+                inj1 = None
+
+            # Sequence mixer (GDN or QSA)
             if block.is_qsa:
                 assert isinstance(block.mixer, QSALayer)
                 qsa_ord = cfg.qsa_ordinal(layer_idx)
@@ -133,12 +147,21 @@ class Verifier:
                 )
                 pending_gdn[gdn_ord] = gdn_snaps
 
-            x = x + mix_out
+            if R is not None and block.hc_attn is not None and inj1 is not None:
+                R = block.hc_attn.write(R, mix_out, inj1)
+            else:
+                x = x + mix_out
 
-            # 2. Sparse MoE FFN (Shared Expert on GPU + Routed Experts via 3-way MoEDrive)
-            h2 = rmsnorm(x, block.norm2, eps=cfg.rms_norm_eps, backend=self.backend)
+            # 2. Pre-FFN norm / Hyper-Connection read
+            if R is not None and block.hc_ffn is not None:
+                h2, inj2 = block.hc_ffn.read(R)
+            else:
+                assert block.norm2 is not None
+                h2 = rmsnorm(x, block.norm2, eps=cfg.rms_norm_eps, backend=self.backend)
+                inj2 = None
+
+            # Sparse MoE FFN (Optional Shared Expert on GPU + Routed Experts via 3-way MoEDrive)
             top_idx, top_w = block.route(h2, top_k=cfg.top_k)
-            shared_out = block.shared_expert(h2)
             routed_out = self.drive.forward_layer(
                 layer_idx,
                 h2,
@@ -146,12 +169,21 @@ class Verifier:
                 top_w,
                 record_heat=record_heat,
             )
-            x = x + shared_out + routed_out
+            ffn_out = routed_out + block.shared_expert(h2) if block.shared_expert is not None else routed_out
+
+            if R is not None and block.hc_ffn is not None and inj2 is not None:
+                R = block.hc_ffn.write(R, ffn_out, inj2)
+            else:
+                x = x + ffn_out
 
         self.drive.end_window(active_rows=W)
 
         if compute_logits:
-            x_final = rmsnorm(x, self.model.final_norm, eps=cfg.rms_norm_eps, backend=self.backend)
+            if R is not None and self.model.output_hc is not None:
+                x_final, _ = self.model.output_hc.read(R)
+            else:
+                assert self.model.final_norm is not None
+                x_final = rmsnorm(x, self.model.final_norm, eps=cfg.rms_norm_eps, backend=self.backend)
             logits = self.model.lm_head(x_final)
             preds = sample_next_tokens(logits, temperature=temperature, top_p=top_p, generator=generator)
         else:
