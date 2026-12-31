@@ -63,6 +63,9 @@ class Trace:
         watch(stack, e.drive, "_stage_blob", "h2d", True)
         watch(stack, e.drive, "_run_expert",
               lambda x, arena, *args, **kw: "gpu_resident" if arena is e.cache.arena else "gpu_miss", True)
+        if e.drive.native is not None:
+            watch(stack, e.drive.native, "grouped", "grouped_experts", True)
+            watch(stack, e.drive.native, "combine", "gpu_combine", True)
         if hasattr(e.model, "qwen_ple"):
             watch(stack, e.model.qwen_ple, "forward", "ple")
         for block in e.model.layers:

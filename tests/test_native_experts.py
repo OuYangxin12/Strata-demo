@@ -86,3 +86,56 @@ def test_native_real_expert_parity():
                     actual = kernels.expert(x, blob, fmt)
                     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
             assert seen == {"IQ1_M", "IQ2_S", "IQ2_XXS"}
+
+
+@pytest.mark.skipif(not os.getenv("STRATA_TEST_GGUF") or not is_triton_usable("cuda"),
+                    reason="Requires STRATA_TEST_GGUF, CUDA and Triton")
+def test_grouped_native_mixed_routes(monkeypatch):
+    """Exercise multi-row routing, shared experts, cache hits and staging reuse."""
+    from strata_edu.cache.expert_cache import ExpertCache
+    from strata_edu.runtime.moe_drive import MoEDrive
+
+    path = os.environ["STRATA_TEST_GGUF"]
+    with ShardedGGUFReader(path) as reader:
+        cfg = parse_qwen38_gguf_config(reader.metadata)
+        layout = NativeLayout.inspect(reader, cfg)
+    gen = torch.Generator().manual_seed(77)
+    x = torch.randn(3, cfg.hidden_dim, generator=gen).half().cuda()
+    ids = torch.stack([torch.arange(10), torch.arange(12, 2, -1), torch.arange(5, 15)]).cuda()
+    scores = torch.randn(ids.shape, generator=gen).softmax(-1).cuda()
+    seen = set()
+    with NativeExpertStore(path, cfg, layout, 32, True) as store:
+        for layer, fmt in enumerate(layout.layers):
+            if fmt.kind in seen:
+                continue
+            seen.add(fmt.kind)
+            cache = ExpertCache(4, cfg.n_layers, cfg.n_experts, layout, device="cuda")
+            cache.warmup_from_profile([(layer, 2), (layer, 6)], store)
+            drive = MoEDrive(cache, store, layout, device="cuda", backend="triton", staging_cap=3)
+            try:
+                drive.grouped_native = False
+                expected = drive.forward_layer(layer, x, ids, scores)
+                drive.grouped_native = True
+                with monkeypatch.context() as guard:
+                    def forbidden(*args, **kwargs):
+                        raise AssertionError("per-expert synchronization or scalar fallback")
+                    guard.setattr(torch.Tensor, "item", forbidden)
+                    guard.setattr(drive, "_run_expert", forbidden)
+                    actual = drive.forward_layer(layer, x, ids, scores)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                assert drive.stats.grouped_batches == 5
+                cache.fill_on_miss = True
+                single = drive.forward_layer(layer, x[:1], ids[:1], scores[:1])
+                assert cache.admissions == 2
+                torch.testing.assert_close(single, expected[:1], rtol=0, atol=0)
+                # The two new admissions are now hits; this route requires no staging.
+                hids = torch.tensor([[2, 6, 0, 1]], device="cuda")
+                weights = scores[:1, :4]
+                before = drive.stats.pcie_bytes_total
+                hit = drive.forward_layer(layer, x[:1], hids, weights)
+                drive.grouped_native = False
+                oracle = drive.forward_layer(layer, x[:1], hids, weights)
+                assert drive.stats.pcie_bytes_total == before
+                torch.testing.assert_close(hit, oracle, rtol=0, atol=0)
+            finally:
+                drive.close()

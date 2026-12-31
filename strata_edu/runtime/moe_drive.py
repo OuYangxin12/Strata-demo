@@ -41,6 +41,7 @@ from strata_edu.storage.native_experts import NativeLayout
 @dataclass
 class MoEDriveStats:
     total_expert_calls: int = 0
+    grouped_batches: int = 0
     vram_hit_calls: int = 0
     pcie_miss_calls: int = 0
     cpu_miss_calls: int = 0
@@ -68,6 +69,7 @@ class MoEDrive:
         explicit_pcie_frac: Optional[float] = None,
         deterministic: bool = False,
     ):
+        self.grouped_native = True
         self.native = None
         if isinstance(layout, NativeLayout):
             from strata_edu.kernels.native_gguf import NativeKernels
@@ -138,6 +140,46 @@ class MoEDrive:
 
     def _stage_blob(self, dst: torch.Tensor, host_blob: torch.Tensor) -> None:
         dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
+
+    def _upload_chunk(self, layer_idx, chunk):
+        stride = self.layout.slot_stride
+        destinations = []
+        for stage_slot, eid in enumerate(chunk):
+            host_blob = self.store.get_blob(layer_idx, eid)
+            slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob)
+            if slot == NOT_RESIDENT:
+                dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
+                self._stage_blob(dst, host_blob)
+                destinations.append((self.staging_arena, stage_slot))
+            else:
+                destinations.append((self.cache.arena, slot))
+            self.stats.pcie_bytes_total += host_blob.numel()
+        return destinations
+
+    def _grouped_layer(self, layer, x, weights, refs, hits, misses):
+        # Process each unique miss once. Staging is reused only after both
+        # projections of the preceding chunk have been enqueued on this stream.
+        x, weights = x.contiguous(), weights.contiguous()
+        rows, top = weights.shape
+        parts = torch.empty((rows * top, x.shape[1] + 4), dtype=torch.float32, device=x.device)
+        ranks = [0] * rows
+        for start in range(0, max(1, len(misses)), self.staging_cap):
+            chunk = misses[start:start + self.staging_cap]
+            locations = self._upload_chunk(layer, chunk)
+            experts = list(hits) if start == 0 else []
+            for eid, (arena, slot) in zip(chunk, locations):
+                experts.append((eid, slot if arena is self.cache.arena else -1 - slot))
+                self.stats.pcie_miss_calls += len(refs[eid])
+            plan = []
+            for eid, slot in experts:
+                for row, pos in refs[eid]:
+                    plan.append((slot, row * top + pos, row * top + ranks[row]))
+                    ranks[row] += 1
+            self.native.grouped(x, self.cache.arena, self.staging_arena,
+                                self.layout.slot_stride, self.layout.layers[layer],
+                                plan, weights, parts)
+            self.stats.grouped_batches += 1
+        return self.native.combine(x, parts, top)
 
     def begin_window(self) -> None:
         self._win_cpu_ms = 0.0
@@ -220,6 +262,8 @@ class MoEDrive:
 
         pcie_eids, cpu_eids = self._split_misses(miss_eids)
         self._win_total_misses += len(miss_eids)
+        if self.native is not None and self.grouped_native:
+            return self._grouped_layer(layer_idx, x_norm, top_w_f32, expert_to_refs, hit_list, miss_eids)
 
         # ------------------------------------------------------------------
         # 1. Dispatch CPU-Miss Pool FIRST so CPU runs concurrently with GPU!
@@ -259,20 +303,9 @@ class MoEDrive:
         # 3. Execute PCIe-DMA Misses via fixed GPU staging buffer (Triton)
         # ------------------------------------------------------------------
         if pcie_eids and self.staging_arena is not None:
-            stride = self.layout.slot_stride
             for chunk_start in range(0, len(pcie_eids), self.staging_cap):
                 chunk = pcie_eids[chunk_start : chunk_start + self.staging_cap]
-                destinations = []
-                for stage_slot, eid in enumerate(chunk):
-                    host_blob = self.store.get_blob(layer_idx, eid)
-                    slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob)
-                    if slot == NOT_RESIDENT:
-                        dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
-                        self._stage_blob(dst, host_blob)
-                        destinations.append((self.staging_arena, stage_slot))
-                    else:
-                        destinations.append((self.cache.arena, slot))
-                    self.stats.pcie_bytes_total += host_blob.numel()
+                destinations = self._upload_chunk(layer_idx, chunk)
                 for stage_slot, eid in enumerate(chunk):
                     rows = [r for (r, _) in expert_to_refs[eid]]
                     x_sub = x_norm[rows]

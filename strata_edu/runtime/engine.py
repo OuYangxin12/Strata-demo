@@ -591,6 +591,8 @@ class StrataEngine:
                 "disk_bytes_read": self.store.stats.disk_bytes_read,
             },
             "drive": {
+                "total_expert_calls": self.drive.stats.total_expert_calls,
+                "grouped_batches": self.drive.stats.grouped_batches,
                 "plan_reason": self.drive.plan.reason,
                 "cpu_miss_enabled": self.drive.miss_pool.cpu_miss_enabled,
                 "pcie_frac": round(self.drive.miss_pool.cur_pcie_frac, 4),
