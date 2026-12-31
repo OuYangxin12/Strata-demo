@@ -28,6 +28,7 @@ class VerifyResult:
     logits: torch.Tensor
     pending_gdn: Dict[int, GDNStepSnapshots]
     pending_ple_prevs: Optional[List[Tuple[int, int]]]
+    ple_rows: Optional[torch.Tensor] = None
 
 
 def sample_next_tokens(
@@ -113,7 +114,11 @@ class Verifier:
             else None
         )
 
+        ple_rows = None
+        ple = getattr(self.model, "qwen_ple", None)
         for layer_idx, block in enumerate(self.model.layers):
+            if ple is not None and layer_idx == ple.layer:
+                R, ple_rows = ple(R, session.committed_tokens, window_tokens, session.ple_history)
             # 1. Pre-mixer norm / Hyper-Connection read
             if R is not None and block.hc_attn is not None:
                 h1, inj1 = block.hc_attn.read(R)
@@ -196,6 +201,7 @@ class Verifier:
             logits=logits,
             pending_gdn=pending_gdn,
             pending_ple_prevs=pending_ple_prevs,
+            ple_rows=ple_rows,
         )
 
     def commit_window(self, session: SessionState, result: VerifyResult, keep: int) -> None:
@@ -210,6 +216,9 @@ class Verifier:
             session.gdn_state[gdn_ord].copy_(snaps.states[keep - 1])
             session.gdn_conv_hist[gdn_ord].copy_(snaps.conv_hists[keep - 1])
 
+        if result.ple_rows is not None:
+            history_len = len(result.ple_rows) - W
+            session.ple_history = result.ple_rows[keep:keep + history_len].clone()
         if result.pending_ple_prevs is not None:
             session.ple_prev = result.pending_ple_prevs[keep - 1]
 

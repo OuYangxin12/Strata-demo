@@ -200,6 +200,13 @@ def load_qwen38_gguf_model_and_store(
         need_repack = not lazy_experts and not _pack_matches_geometry(pack_path, cfg)
 
         model = HybridMoEDenseModel(cfg)
+        if reader.has_tensor("per_layer_token_embd.weight"):
+            from strata_edu.model.ple import QwenPLE
+            prefix = metadata["general.architecture"] + ".ple."
+            model.qwen_ple = QwenPLE(reader, cfg, {
+                k[len(prefix):]: v for k, v in metadata.items() if k.startswith(prefix)
+            })
+
         # 1. Global tensors: token_embd, output_hc / output_norm, output.weight
         emb = reader.read_tensor_f32("token_embd.weight")
         model.embed.weight.copy_(emb)

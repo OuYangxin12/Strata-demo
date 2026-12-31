@@ -118,6 +118,7 @@ class GGUFVocabTokenizer:
         tokens = metadata.get("tokenizer.ggml.tokens")
         if not isinstance(tokens, list) or not tokens:
             raise ValueError("GGUF metadata missing non-empty `tokenizer.ggml.tokens`")
+        self.add_bos = metadata.get("tokenizer.ggml.add_bos_token", True)
         self.id_to_piece: List[str] = [str(t) for t in tokens]
         self.piece_to_id: Dict[str, int] = {p: i for i, p in enumerate(self.id_to_piece)}
         self.bos_token_id: Optional[int] = (
@@ -175,7 +176,7 @@ class GGUFVocabTokenizer:
 
     def encode(self, text: str, add_bos: bool = True) -> List[int]:
         ids: List[int] = []
-        if add_bos and self.bos_token_id is not None:
+        if add_bos and self.add_bos and self.bos_token_id is not None:
             ids.append(self.bos_token_id)
 
         raw = text.encode("utf-8")

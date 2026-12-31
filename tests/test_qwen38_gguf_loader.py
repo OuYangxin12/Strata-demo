@@ -91,7 +91,7 @@ def _qwen38_fp32_reference_logits(gguf_path: Path, token_ids: list[int]) -> torc
                 S = cfg.gdn_head_dim
                 kh, vh = cfg.effective_gdn_k_heads, cfg.gdn_heads
                 qk_dim = kh * S
-                rep = vh // kh
+                head_ids = torch.arange(vh) % kh
                 state = torch.zeros(vh, S, S)
                 hist = torch.zeros(cfg.gdn_conv_kernel - 1, cfg.gdn_conv_channels)
                 ys = []
@@ -99,11 +99,10 @@ def _qwen38_fp32_reference_logits(gguf_path: Path, token_ids: list[int]) -> torc
                     win = torch.cat([hist, qkv[t].unsqueeze(0)], dim=0)
                     h_conv = F.silu((win.transpose(0, 1) * conv_w).sum(dim=-1))
                     hist = win[1:]
-                    qt = F.normalize(h_conv[:qk_dim].view(kh, S), dim=-1, eps=1e-6) / math.sqrt(S)
-                    kt = F.normalize(h_conv[qk_dim : 2 * qk_dim].view(kh, S), dim=-1, eps=1e-6)
+                    qk = h_conv[:2*qk_dim].view(2, kh, S)
+                    qk = qk / torch.sqrt((qk ** 2).sum(-1, keepdim=True) + cfg.rms_norm_eps)
+                    qt, kt = qk[0, head_ids] / math.sqrt(S), qk[1, head_ids]
                     vt = h_conv[2 * qk_dim :].view(vh, S)
-                    qt = qt.repeat_interleave(rep, dim=0)
-                    kt = kt.repeat_interleave(rep, dim=0)
                     state = state * alpha[t].view(vh, 1, 1)
                     pred = torch.einsum("hkv,hk->hv", state, kt)
                     state = state + torch.einsum("hk,hv->hkv", kt, beta[t].view(vh, 1) * (vt - pred))
@@ -226,5 +225,52 @@ def test_qwen38_gguf_loader_exact_parity_spec_and_prefix_reuse(tmp_path: Path, l
         r_fresh = engine.generate(turn2, max_new_tokens=6, use_spec=False, reuse_prefix=False, adapt_every=0)
         assert r_reuse.reused_prefix == len(prompt) + len(r_plain.output_tokens) - 1
         assert r_reuse.output_tokens == r_fresh.output_tokens
+    finally:
+        engine.close()
+
+
+def test_q2_0_signed_codes_and_gguf_bos_flag():
+    import struct
+
+    block = struct.pack("<e", 0.5) + bytes([0b11100100] * 16)
+    decoded = dequantize_ggml(block, "Q2_0", (64,))
+    torch.testing.assert_close(decoded, torch.tensor([-0.5, 0., 0.5, 1.] * 16))
+    tok = GGUFVocabTokenizer({"tokenizer.ggml.tokens": ["<bos>", "a"],
+                              "tokenizer.ggml.bos_token_id": 0,
+                              "tokenizer.ggml.add_bos_token": False})
+    assert tok.encode("a") == [1]
+
+
+def test_gguf_ple_prefix_rollback(tmp_path, monkeypatch):
+    from strata_edu.loaders import qwen38_gguf
+
+    def with_ple(path, meta, tensors):
+        params = dict(layers=[1], eos_token_id=9, layer_multipliers=[3, 5, 7],
+                      head_offsets=[0, 11], head_vocab_sizes=[11, 13],
+                      heads_per_ngram=1, ngram_size=3)
+        meta.update({"qwen4exp.ple." + k: v for k, v in params.items()})
+        gen = torch.Generator().manual_seed(123)
+        tensors["per_layer_token_embd.weight"] = (torch.randn(24, 32, generator=gen), "F32")
+        for name, shape in dict(key=(256, 64), value=(64, 64), conv1d=(256, 4),
+                                norm_key=(256,), norm_query=(256,), norm_conv=(256,)).items():
+            tensors[f"blk.1.ple_{name}.weight"] = (torch.randn(*shape, generator=gen) * 0.1, "F32")
+        return write_gguf(path, meta, tensors)
+
+    monkeypatch.setattr(qwen38_gguf, "write_gguf", with_ple)
+    path = write_synthetic_qwen38_gguf(tmp_path / "ple.gguf")
+    engine = StrataEngine.from_qwen38_gguf(path, device="cpu", backend="torch", lazy_experts=True)
+    try:
+        ple = engine.model.qwen_ple
+        assert list(ple.rows([4, 9, 2])) == [(6 ^ 45) % 11, 11 + (6 ^ 45 ^ 63) % 13]
+        state, verifier = engine.session, engine.verifier
+        full = verifier.verify_window(state, [1, 2, 3, 4, 5], temperature=0.)
+        verifier.commit_window(state, full, 3)
+        assert state.ple_history.shape == (9, 4, 64)
+        snap = state.snapshot()
+        state.reset()
+        state.restore(snap)
+        tail = verifier.verify_window(state, [4, 5], temperature=0.)
+        torch.testing.assert_close(tail.ple_rows[-2:], full.ple_rows[-2:], atol=1e-4, rtol=1e-4)
+        torch.testing.assert_close(tail.logits, full.logits[-2:], atol=1e-4, rtol=1e-4)
     finally:
         engine.close()

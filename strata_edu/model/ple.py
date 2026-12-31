@@ -67,3 +67,74 @@ class PLELookup(nn.Module):
         emb = self.table.index_select(0, idx_t).to(device=device, dtype=self.proj.weight.dtype)
         out = self.proj(emb) * torch.tanh(self.gate)
         return out.to(dtype), next_prevs
+
+
+class QwenPLE(nn.Module):
+    """Read only the selected n-gram rows from the original GGUF shard."""
+
+    def __init__(self, reader, cfg, meta):
+        super().__init__()
+        self.meta = meta
+        self.eps = cfg.rms_norm_eps
+        self.layer, = meta["layers"]
+        name = "per_layer_token_embd.weight"
+        owner = reader._tensor_owner[name]
+        self.info = owner.tensors[name]
+        self.path = owner.path
+        self.base = owner.data_start + self.info.offset
+        for part in ("key", "value", "norm_key", "norm_query", "norm_conv", "conv1d"):
+            tensor = reader.read_tensor_f32(f"blk.{self.layer}.ple_{part}.weight")
+            self.register_buffer(part, tensor)
+
+    def rows(self, tokens):
+        m = self.meta
+        eos = m["eos_token_id"]
+        a, b, c = m["layer_multipliers"]
+        older, recent = tokens[-3:-1]
+        if recent in (-1, eos):
+            recent = older = eos
+        if older == -1:
+            older = eos
+        pair = tokens[-1] * a ^ recent * b
+        triple = pair ^ older * c
+        for i, size in enumerate(m["head_vocab_sizes"]):
+            h = pair if i < m["heads_per_ngram"] else triple
+            yield m["head_offsets"][i] + (h % (1 << 64)) % size
+
+    def forward(self, residual, previous, tokens, history):
+        from strata_edu.loaders.gguf_io import dequantize_ggml
+
+        count, width = self.info.torch_shape
+        stride = self.info.nbytes // count
+        ctx = [-1, -1, *previous[-2:]]
+        data = bytearray()
+        with self.path.open("rb") as f:
+            for token in tokens:
+                ctx.append(token)
+                for row in self.rows(ctx):
+                    if not 0 <= row < count:
+                        raise ValueError("PLE row outside embedding table")
+                    f.seek(self.base + row * stride)
+                    data.extend(f.read(stride))
+        w, hc, d = residual.shape
+        emb = dequantize_ggml(data, self.info.type_name, (len(data) // stride, width))
+        emb = emb.reshape(w, d).to(residual)
+
+        def norm(x, gamma):
+            x = x.reshape(w, hc, d).float()
+            return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + self.eps) * gamma.view(hc, d)
+
+        key = norm(emb @ self.key.T, self.norm_key)
+        query = norm(residual, self.norm_query)
+        score = (key * query).sum(-1, keepdim=True) / d**0.5
+        gate = torch.sigmoid(score.sign() * score.abs().clamp_min(1e-6).sqrt())
+        gated = gate * (emb @ self.value.T).unsqueeze(1)
+        current = norm(gated, self.norm_conv)
+        dilation = self.meta["ngram_size"]
+        length = (self.conv1d.shape[1] - 1) * dilation
+        if history is None:
+            history = current.new_zeros(length, hc, d)
+        padded = torch.cat((history, current))
+        conv = sum(padded[i*dilation:i*dilation+w] * weight.reshape(hc, d)
+                   for i, weight in enumerate(self.conv1d.T))
+        return (residual + gated + torch.nn.functional.silu(conv)).to(residual), padded

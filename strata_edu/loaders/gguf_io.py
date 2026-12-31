@@ -168,7 +168,7 @@ def dequantize_ggml(raw_bytes: bytes | bytearray | memoryview, type_name: str, s
         d = _f16_col(b, 0)
         qs = b[:, 2:18]
         shifts = np.array([0, 2, 4, 6], dtype=np.uint8).reshape(1, 1, 4)
-        q = ((qs[:, :, None] >> shifts) & np.uint8(3)).reshape(n, 64).astype(np.float32) - 1.5
+        q = ((qs[:, :, None] >> shifts) & np.uint8(3)).reshape(n, 64).astype(np.float32) - 1.0
         out = d * q
     elif type_name == "Q2_K":
         scales, qs = b[:, :16], b[:, 16:80]

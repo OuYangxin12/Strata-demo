@@ -34,6 +34,7 @@ class SessionSnapshot:
     qsa_k_scale: torch.Tensor
     qsa_v_i8: torch.Tensor
     qsa_v_scale: torch.Tensor
+    ple_history: Optional[torch.Tensor] = None
 
     @property
     def seq_len(self) -> int:
@@ -44,6 +45,7 @@ class SessionSnapshot:
         dst.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "committed_tokens": list(self.committed_tokens),
+            "ple_history": self.ple_history,
             "ple_prev": self.ple_prev,
             "gdn_state": self.gdn_state.detach().cpu(),
             "gdn_conv_hist": self.gdn_conv_hist.detach().cpu(),
@@ -60,6 +62,7 @@ class SessionSnapshot:
         data = torch.load(path, map_location="cpu", weights_only=True)
         return cls(
             committed_tokens=list(data["committed_tokens"]),
+            ple_history=data.get("ple_history"),
             ple_prev=tuple(data["ple_prev"]),
             gdn_state=data["gdn_state"],
             gdn_conv_hist=data["gdn_conv_hist"],
@@ -104,6 +107,7 @@ class SessionState:
             (n_gdn, max(1, cfg.gdn_conv_kernel - 1), gdn_conv_ch), dtype=torch.float32, device=self.device
         )
 
+        self.ple_history = None
         self.ple_prev: Tuple[int, int] = (-1, -1)
         self.committed_tokens: List[int] = []
         self._checkpoints: List[SessionSnapshot] = []
@@ -119,6 +123,7 @@ class SessionState:
         self.qsa_v_scale.fill_(1.0)
         self.gdn_state.zero_()
         self.gdn_conv_hist.zero_()
+        self.ple_history = None
         self.ple_prev = (-1, -1)
         self.committed_tokens.clear()
 
@@ -128,6 +133,7 @@ class SessionState:
         return SessionSnapshot(
             committed_tokens=list(self.committed_tokens),
             ple_prev=self.ple_prev,
+            ple_history=None if self.ple_history is None else self.ple_history.detach().cpu().clone(),
             gdn_state=self.gdn_state.detach().clone().cpu(),
             gdn_conv_hist=self.gdn_conv_hist.detach().clone().cpu(),
             qsa_k_i8=self.qsa_k_i8[:, :n].detach().clone().cpu(),
@@ -150,6 +156,7 @@ class SessionState:
         self.gdn_state.copy_(snap.gdn_state.to(self.device))
         self.gdn_conv_hist.copy_(snap.gdn_conv_hist.to(self.device))
         self.ple_prev = snap.ple_prev
+        self.ple_history = None if snap.ple_history is None else snap.ple_history.to(self.device)
         self.committed_tokens = list(snap.committed_tokens)
 
     def save_checkpoint(self, max_checkpoints: int = 8) -> SessionSnapshot:

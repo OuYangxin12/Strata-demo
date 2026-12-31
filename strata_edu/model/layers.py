@@ -280,11 +280,12 @@ class GDNLayer(nn.Module):
             k_raw = h[self.qk_dim : 2 * self.qk_dim].view(self.k_heads, self.head_dim)
             v_h = h[2 * self.qk_dim :].view(self.v_heads, self.head_dim)
 
-            q_h = F.normalize(q_raw, dim=-1, eps=1e-6) * q_scale
-            k_h = F.normalize(k_raw, dim=-1, eps=1e-6)
+            q_h = q_raw * torch.rsqrt(q_raw.square().sum(-1, keepdim=True) + self.rms_norm_eps) * q_scale
+            k_h = k_raw * torch.rsqrt(k_raw.square().sum(-1, keepdim=True) + self.rms_norm_eps)
             if rep > 1:
-                q_h = q_h.repeat_interleave(rep, dim=0)
-                k_h = k_h.repeat_interleave(rep, dim=0)
+                # Qwen3.8 GDN maps value head h to Q/K head h % k_heads.
+                q_h = q_h.repeat(rep, 1)
+                k_h = k_h.repeat(rep, 1)
 
             out_h, state = gdn_recurrent_step(
                 q_h.to(x.dtype),
