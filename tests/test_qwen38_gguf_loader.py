@@ -3,6 +3,7 @@
 import math
 from pathlib import Path
 
+import pytest
 import torch
 import torch.nn.functional as F
 
@@ -191,15 +192,18 @@ def test_gguf_vocab_tokenizer_byte_and_bpe():
     assert bpe_tok.decode(enc) == "hello hello"
 
 
-def test_qwen38_gguf_loader_exact_parity_spec_and_prefix_reuse(tmp_path: Path):
+@pytest.mark.parametrize("lazy_experts", [False, True])
+def test_qwen38_gguf_loader_exact_parity_spec_and_prefix_reuse(tmp_path: Path, lazy_experts):
     cfg = HybridMoEConfig.qwen38_tiny_gguf()
     gguf_path = write_synthetic_qwen38_gguf(tmp_path / "qwen38_tiny.gguf", cfg=cfg, seed=55, expert_qtype="Q4_0")
     prompt = [0, 72, 101, 108, 108, 111, 72, 101, 108, 108, 111]
 
     ref_logits = _qwen38_fp32_reference_logits(gguf_path, prompt)
 
-    engine = StrataEngine.from_qwen38_gguf(gguf_path, vram_slots=12, device="cpu", backend="torch")
+    engine = StrataEngine.from_qwen38_gguf(gguf_path, vram_slots=12, device="cpu", backend="torch", lazy_experts=lazy_experts)
     try:
+        if lazy_experts:
+            assert not list(tmp_path.glob("*.strk*"))
         assert engine.cfg.arch_family == "qwen38_gguf"
         assert engine.cfg.hc_count == 4
         assert engine.cfg.gdn_exact_qwen38 is True

@@ -55,6 +55,7 @@ def main() -> None:
     parser.add_argument("--hf-moe", default=None, help="Path to HuggingFace Small-MoE directory")
     parser.add_argument("--qwen38-gguf", default=None, help="Path to Qwen3.8-Flash-Next GGUF file")
     parser.add_argument("--self-demo", action="store_true", help="Offline demo of both loaders using tiny real files")
+    parser.add_argument("--lazy-experts", action="store_true", help="Convert Qwen GGUF experts on demand without building STRK")
     parser.add_argument("--pack-cache", default=None)
     parser.add_argument("--profile", default=None)
     parser.add_argument("--vram-slots", type=int, default=None)
@@ -68,7 +69,6 @@ def main() -> None:
     parser.add_argument("--no-spec", action="store_true")
     parser.add_argument("--print-telemetry", action="store_true")
     args = parser.parse_args()
-
     if args.self_demo or (not args.hf_moe and not args.qwen38_gguf):
         with tempfile.TemporaryDirectory(prefix="strata_edu_loaders_") as tmp:
             tmp_p = Path(tmp)
@@ -104,6 +104,7 @@ def main() -> None:
     else:
         engine = StrataEngine.from_qwen38_gguf(
             args.qwen38_gguf,
+            lazy_experts=args.lazy_experts,
             pack_cache_path=args.pack_cache,
             profile_path=args.profile,
             vram_slots=args.vram_slots,

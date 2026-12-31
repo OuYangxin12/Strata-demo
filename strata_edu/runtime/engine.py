@@ -219,6 +219,7 @@ class StrataEngine:
         explicit_pcie_frac: Optional[float] = None,
         deterministic: bool = True,
         verbose: bool = False,
+        lazy_experts: bool = False,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -230,6 +231,7 @@ class StrataEngine:
             device=dev,
             pin_memory=(dev.type == "cuda"),
             verbose=verbose,
+            lazy_experts=lazy_experts,
         )
         tokenizer: TokenizerLike = (
             GGUFVocabTokenizer(metadata)
@@ -241,7 +243,7 @@ class StrataEngine:
             model=model,
             store=store,
             dev=dev,
-            vram_slots=vram_slots,
+            vram_slots=16 if lazy_experts and vram_slots is None else vram_slots,
             profile_path=profile_path,
             backend=backend,
             cpu_cfg=cpu_cfg,

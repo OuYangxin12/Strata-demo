@@ -144,6 +144,36 @@ def _pack_matches_geometry(pack_path: Path, cfg: HybridMoEConfig) -> bool:
     )
 
 
+class _LazyGGUFStore(ExpertStore):
+    """Convert routed experts on cache misses using the same Q4 layout as STRK."""
+
+    def __init__(self, path, cfg, capacity, pin):
+        super().__init__(cfg.n_layers, cfg.n_experts, cfg.expert_layout,
+                         ram_capacity=capacity, pin_memory=pin)
+        self.reader = ShardedGGUFReader(path)
+
+    def _read_from_disk(self, layer: int, expert: int) -> torch.Tensor:
+        blob = _pack_slice(self.reader, layer, expert, self.layout)
+        self.stats.disk_reads += 1
+        self.stats.disk_bytes_read += sum(
+            self.reader.tensor_info(name).nbytes // self.n_experts for name in _expert_names(layer)
+        )
+        return blob
+
+    def close(self):
+        self.reader.close()
+        super().close()
+
+
+def _expert_names(layer):
+    return [f"blk.{layer}.ffn_{part}_exps.weight" for part in ("gate", "up", "down")]
+
+
+def _pack_slice(reader, layer, expert, layout):
+    weights = [reader.read_3d_slice_f32(name, expert) for name in _expert_names(layer)]
+    return pack_expert_blob(*weights, layout)
+
+
 def load_qwen38_gguf_model_and_store(
     gguf_path: str | os.PathLike[str] | Sequence[str | os.PathLike[str]],
     pack_cache_path: Optional[str | os.PathLike[str]] = None,
@@ -153,6 +183,7 @@ def load_qwen38_gguf_model_and_store(
     pin_memory: bool = True,
     group_size: int = DEFAULT_GROUP_SIZE,
     verbose: bool = False,
+    lazy_experts: bool = False,
 ) -> Tuple[HybridMoEConfig, HybridMoEDenseModel, ExpertStore, Dict[str, Any]]:
     """Load a Qwen3.8-Flash-Next GGUF file (single or multi-shard) into Strata-Edu."""
     first_path = Path(gguf_path[0] if isinstance(gguf_path, (list, tuple)) else gguf_path)
@@ -166,10 +197,9 @@ def load_qwen38_gguf_model_and_store(
         metadata = dict(reader.metadata)
         cfg = parse_qwen38_gguf_config(metadata, max_seq_len=max_seq_len, group_size=group_size)
         layout = cfg.expert_layout
-        need_repack = not _pack_matches_geometry(pack_path, cfg)
+        need_repack = not lazy_experts and not _pack_matches_geometry(pack_path, cfg)
 
         model = HybridMoEDenseModel(cfg)
-
         # 1. Global tensors: token_embd, output_hc / output_norm, output.weight
         emb = reader.read_tensor_f32("token_embd.weight")
         model.embed.weight.copy_(emb)
@@ -257,20 +287,18 @@ def load_qwen38_gguf_model_and_store(
                 for layer_idx in range(cfg.n_layers):
                     if verbose:
                         print(f"[Qwen3.8 GGUF Pack] Repacking layer {layer_idx + 1}/{cfg.n_layers} ({cfg.n_experts} experts)...")
-                    g_name = f"blk.{layer_idx}.ffn_gate_exps.weight"
-                    u_name = f"blk.{layer_idx}.ffn_up_exps.weight"
-                    d_name = f"blk.{layer_idx}.ffn_down_exps.weight"
                     for eid in range(cfg.n_experts):
-                        wg = reader.read_3d_slice_f32(g_name, eid)
-                        wu = reader.read_3d_slice_f32(u_name, eid)
-                        wd = reader.read_3d_slice_f32(d_name, eid)
-                        blob = pack_expert_blob(wg, wu, wd, layout)
+                        blob = _pack_slice(reader, layer_idx, eid, layout)
                         f.write(blob.numpy().tobytes())
             os.replace(tmp, pack_path)
 
     dev = torch.device(device)
     model.to_compute_device(dev)
-    store = ExpertStore.from_pack(pack_path, ram_capacity=ram_capacity, pin_memory=(pin_memory and dev.type == "cuda"))
+    if lazy_experts:
+        store = _LazyGGUFStore(gguf_path, cfg, ram_capacity if ram_capacity is not None else 128,
+                               pin_memory and dev.type == "cuda")
+    else:
+        store = ExpertStore.from_pack(pack_path, ram_capacity=ram_capacity, pin_memory=(pin_memory and dev.type == "cuda"))
     return cfg, model, store, metadata
 
 
