@@ -1,0 +1,273 @@
+"""MoE Drive: 3-Way Hybrid Expert Execution (VRAM Hit + PCIe DMA Staging + CPU Pool).
+
+Mirrors Strata's `Drive` (`engine/src/program/generate.cpp`):
+For each layer and each window of tokens `X [W, hidden_dim]`:
+1. Group routed `(row, k)` pairs by unique `expert_id` so every expert blob is read
+   and computed AT MOST ONCE per window (amortizing bandwidth across speculative rows!).
+2. Split unique experts using `ExpertCache.slot_of(layer, eid)`:
+   - **Hit (`slot >= 0`)**: Execute directly on GPU VRAM using `moe_cached_expert` (Triton).
+   - **Miss (`slot == -1`)**: Split according to `CpuMoeMissPool.cur_pcie_frac`:
+       * **PCIe DMA Staging (`n_pcie` experts)**: Copy Q4 blobs from Tier 1 Pinned RAM
+         into a fixed-size GPU staging buffer (`staging_arena`) and execute on GPU (Triton).
+       * **CPU Concurrent Pool (`n_cpu` experts)**: Dispatch concurrently to `CpuExpertWorkerPool`
+         while the GPU executes VRAM hits + PCIe staged experts, then scatter-add results back!
+"""
+
+from __future__ import annotations
+
+import time
+from collections import defaultdict
+from dataclasses import dataclass
+from typing import Dict, List, Optional, Tuple
+
+import torch
+
+from strata_edu.cache.expert_cache import NOT_RESIDENT, ExpertCache
+from strata_edu.kernels.ops import BackendKind, moe_cached_expert
+from strata_edu.quant.q4 import ExpertBlobLayout
+from strata_edu.runtime.cpu_moe_pool import (
+    CpuExpertsConfig,
+    CpuExpertWorkerPool,
+    CpuMoeActivationInput,
+    CpuMoeMissPool,
+    default_auto_cpu_miss_workers,
+    plan_cpu_moe_activation,
+)
+from strata_edu.storage.expert_store import ExpertStore
+
+
+@dataclass
+class MoEDriveStats:
+    total_expert_calls: int = 0
+    vram_hit_calls: int = 0
+    pcie_miss_calls: int = 0
+    cpu_miss_calls: int = 0
+    cpu_ms_total: float = 0.0
+    pcie_bytes_total: int = 0
+
+    @property
+    def hit_rate(self) -> float:
+        return self.vram_hit_calls / self.total_expert_calls if self.total_expert_calls > 0 else 0.0
+
+
+class MoEDrive:
+    """Coordinates Tier 0 VRAM hits, Tier 1/2 PCIe DMA misses, and CPU-pool misses."""
+
+    def __init__(
+        self,
+        cache: ExpertCache,
+        store: ExpertStore,
+        layout: ExpertBlobLayout,
+        device: torch.device | str = "cpu",
+        backend: BackendKind = "auto",
+        staging_cap: int = 16,
+        cpu_cfg: Optional[CpuExpertsConfig] = None,
+        link_gbs: float = 24.0,
+        explicit_pcie_frac: Optional[float] = None,
+        deterministic: bool = False,
+    ):
+        self.cache = cache
+        self.store = store
+        self.layout = layout
+        self.device = torch.device(device)
+        self.backend: BackendKind = backend
+        self.staging_cap = max(1, int(staging_cap))
+        self.stats = MoEDriveStats()
+
+        pcie_capable = self.device.type == "cuda"
+        workers = default_auto_cpu_miss_workers()
+        cfg = cpu_cfg or CpuExpertsConfig()
+
+        plan = plan_cpu_moe_activation(
+            CpuMoeActivationInput(
+                cfg=cfg,
+                pool_frac=cache.pool_frac,
+                link_gbs=link_gbs,
+                cpu_workers=workers,
+                staging_cap=self.staging_cap,
+                pcie_explicit=(explicit_pcie_frac is not None),
+                explicit_pcie_frac=-1.0 if explicit_pcie_frac is None else explicit_pcie_frac,
+                deterministic=deterministic,
+                pcie_capable=pcie_capable,
+            )
+        )
+        self.plan = plan
+        self.miss_pool = CpuMoeMissPool()
+        self.miss_pool.configure(
+            plan=plan,
+            link_gbs=link_gbs,
+            blob_bytes=float(layout.slot_stride),
+            staging_cap=self.staging_cap,
+        )
+
+        # Fixed-size GPU staging arena for PCIe-DMA missed experts (zero runtime malloc)
+        self.staging_arena: Optional[torch.Tensor] = (
+            torch.zeros(self.staging_cap * layout.slot_stride, dtype=torch.uint8, device=self.device)
+            if pcie_capable
+            else None
+        )
+        self._dma_stream: Optional[torch.cuda.Stream] = (
+            torch.cuda.Stream(device=self.device) if pcie_capable else None
+        )
+
+        n_cpu_workers = plan.worker_override if plan.worker_override > 0 else workers
+        self.cpu_pool = CpuExpertWorkerPool(n_workers=n_cpu_workers, layout=layout)
+
+        # Per-window counters for online self-calibration
+        self._win_cpu_ms: float = 0.0
+        self._win_cpu_jobs: int = 0
+        self._win_total_misses: int = 0
+
+    def begin_window(self) -> None:
+        self._win_cpu_ms = 0.0
+        self._win_cpu_jobs = 0
+        self._win_total_misses = 0
+
+    def end_window(self, active_rows: int = 1) -> None:
+        if self._win_cpu_jobs > 0:
+            self.miss_pool.on_window(
+                ms_cpu_run=self._win_cpu_ms,
+                cpu_jobs=self._win_cpu_jobs,
+                active_batch_rows=active_rows,
+                total_miss_jobs=self._win_total_misses,
+            )
+
+    def _split_misses(self, miss_eids: List[int]) -> Tuple[List[int], List[int]]:
+        """Split unique missed expert IDs into `(pcie_eids, cpu_eids)`."""
+        if not miss_eids:
+            return [], []
+        if self.staging_arena is None or not self.plan.cpu_miss_enabled and self.device.type != "cuda":
+            return [], miss_eids
+        if self.staging_arena is None:
+            return [], miss_eids
+
+        frac = self.miss_pool.cur_pcie_frac
+        if not self.miss_pool.cpu_miss_enabled or frac >= 1.0:
+            # Pure PCIe DMA (chunked if exceeding staging_cap)
+            return miss_eids, []
+        if frac <= 0.0:
+            return [], miss_eids
+
+        n_pcie = int(round(len(miss_eids) * frac))
+        n_pcie = min(n_pcie, self.staging_cap, len(miss_eids))
+        return miss_eids[:n_pcie], miss_eids[n_pcie:]
+
+    def forward_layer(
+        self,
+        layer_idx: int,
+        x_norm: torch.Tensor,
+        top_idx: torch.Tensor,
+        top_weights: torch.Tensor,
+        record_heat: bool = True,
+    ) -> torch.Tensor:
+        """Execute all routed experts for `layer_idx` across a window `x_norm [W, H]`.
+
+        Args:
+            x_norm: [W, hidden_dim] on `self.device`
+            top_idx: [W, top_k] int64 expert indices
+            top_weights: [W, top_k] float32 routing weights
+        Returns:
+            routed_out: [W, hidden_dim] on `self.device` with `x_norm.dtype`
+        """
+        W, H = x_norm.shape
+        top_idx_cpu = top_idx.detach().to("cpu").tolist()
+        top_w_f32 = top_weights.detach().to(device=self.device, dtype=torch.float32)
+
+        # Group (row_idx, k_pos) by unique expert_id so each expert runs ONCE per window
+        expert_to_refs: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
+        all_routed_eids: List[int] = []
+        for row_i, row_eids in enumerate(top_idx_cpu):
+            for k_pos, eid in enumerate(row_eids):
+                expert_to_refs[eid].append((row_i, k_pos))
+                all_routed_eids.append(eid)
+
+        if record_heat:
+            self.cache.record_routing(layer_idx, all_routed_eids)
+
+        hit_list: List[Tuple[int, int]] = []  # (eid, slot_id)
+        miss_eids: List[int] = []
+        for eid in expert_to_refs:
+            slot = self.cache.slot_of(layer_idx, eid)
+            if slot != NOT_RESIDENT:
+                hit_list.append((eid, slot))
+                self.cache.stats.hits += len(expert_to_refs[eid])
+                self.stats.vram_hit_calls += len(expert_to_refs[eid])
+            else:
+                miss_eids.append(eid)
+                self.cache.stats.misses += len(expert_to_refs[eid])
+            self.stats.total_expert_calls += len(expert_to_refs[eid])
+
+        pcie_eids, cpu_eids = self._split_misses(miss_eids)
+        self._win_total_misses += len(miss_eids)
+
+        # ------------------------------------------------------------------
+        # 1. Dispatch CPU-Miss Pool FIRST so CPU runs concurrently with GPU!
+        # ------------------------------------------------------------------
+        t_cpu0 = time.perf_counter()
+        cpu_futures = []
+        if cpu_eids:
+            # Transfer window activations once to CPU float32
+            x_cpu_all = x_norm.detach().to(device="cpu", dtype=torch.float32)
+            cpu_jobs: List[Tuple[int, torch.Tensor, torch.Tensor]] = []
+            for eid in cpu_eids:
+                rows = [r for (r, _) in expert_to_refs[eid]]
+                x_sub_cpu = x_cpu_all[rows]
+                blob_cpu = self.store.get_blob(layer_idx, eid)
+                cpu_jobs.append((eid, x_sub_cpu, blob_cpu))
+                self.stats.cpu_miss_calls += len(rows)
+            cpu_futures = self.cpu_pool.submit_batch(cpu_jobs)
+
+        out_acc = torch.zeros((W, H), device=self.device, dtype=torch.float32)
+
+        def _scatter_add(eid: int, y_sub: torch.Tensor) -> None:
+            refs = expert_to_refs[eid]
+            y_f32 = y_sub.to(device=self.device, dtype=torch.float32)
+            for idx_in_sub, (row_i, k_pos) in enumerate(refs):
+                out_acc[row_i].add_(y_f32[idx_in_sub], alpha=float(top_w_f32[row_i, k_pos].item()))
+
+        # ------------------------------------------------------------------
+        # 2. Execute Tier 0 VRAM Hits directly from ExpertCache arena (Triton)
+        # ------------------------------------------------------------------
+        for eid, slot in hit_list:
+            rows = [r for (r, _) in expert_to_refs[eid]]
+            x_sub = x_norm[rows]
+            y_sub = moe_cached_expert(x_sub, self.cache.arena, slot, self.layout, backend=self.backend)
+            _scatter_add(eid, y_sub)
+
+        # ------------------------------------------------------------------
+        # 3. Execute PCIe-DMA Misses via fixed GPU staging buffer (Triton)
+        # ------------------------------------------------------------------
+        if pcie_eids and self.staging_arena is not None:
+            stride = self.layout.slot_stride
+            for chunk_start in range(0, len(pcie_eids), self.staging_cap):
+                chunk = pcie_eids[chunk_start : chunk_start + self.staging_cap]
+                for stage_slot, eid in enumerate(chunk):
+                    host_blob = self.store.get_blob(layer_idx, eid)
+                    dst = self.staging_arena[stage_slot * stride : (stage_slot + 1) * stride]
+                    dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
+                    self.stats.pcie_bytes_total += stride
+                for stage_slot, eid in enumerate(chunk):
+                    rows = [r for (r, _) in expert_to_refs[eid]]
+                    x_sub = x_norm[rows]
+                    y_sub = moe_cached_expert(
+                        x_sub, self.staging_arena, stage_slot, self.layout, backend=self.backend
+                    )
+                    self.stats.pcie_miss_calls += len(rows)
+                    _scatter_add(eid, y_sub)
+
+        # ------------------------------------------------------------------
+        # 4. Join CPU-Miss Pool results and merge back onto GPU
+        # ------------------------------------------------------------------
+        if cpu_futures:
+            for eid, fut in cpu_futures:
+                y_sub_cpu = fut.result()
+                _scatter_add(eid, y_sub_cpu)
+            cpu_ms = (time.perf_counter() - t_cpu0) * 1000.0
+            self.stats.cpu_ms_total += cpu_ms
+            self._win_cpu_ms += cpu_ms
+            self._win_cpu_jobs += len(cpu_eids)
+
+        return out_acc.to(x_norm.dtype)
+
+    def close(self) -> None:
+        self.cpu_pool.close()

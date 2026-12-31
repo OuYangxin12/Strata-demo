@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "strata-edu"
+version = "0.1.0"
+description = "Educational PyTorch + Triton LLM inference engine inspired by Strata (for Ryzen 9 9950X + RTX 4090D + Windows 11)"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.3.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+win11-triton = [
+    "triton-windows>=3.1.0",
+]
+linux-triton = [
+    "triton>=3.0.0",
+]
+
+[project.scripts]
+strata-edu-demo = "examples.demo_walkthrough:main"
+strata-edu-serve = "strata_edu.serve.http_server:main"
+strata-edu-proto = "strata_edu.serve.protocol:main"
+
+[tool.setuptools.packages.find]
+include = ["strata_edu*", "examples*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v"
