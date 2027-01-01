@@ -6,8 +6,25 @@ from types import SimpleNamespace
 import pytest
 
 from examples.profile_experts import Trace, main
+from examples.bench_continuous import compare
 from strata_edu.kernels.ops import is_triton_usable
 from strata_edu.loaders.qwen38_gguf import write_synthetic_qwen38_gguf
+
+
+def test_continuous_report_rejects_unmatched_work():
+    run = dict(tokens=[1, 2], finish="length", tps=2, prefill_ms=10, wall_s=1.01,
+               total_expert_calls=10, disk_reads=3, pcie_bytes_total=1024)
+    old = dict(model="test", gpu="gpu", torch="test", threads=1, prompt_ids=[3],
+               max_new=2, slots=1, grouped=False, stable_order=True, runs=[run])
+    new = dict(old, grouped=True, runs=[dict(run, tps=4)])
+    assert compare(old, new)[0]["decode_speedup"] == 2
+    with pytest.raises(ValueError, match="token IDs"):
+        compare(old, dict(new, runs=[dict(run, tokens=[1, 3])]))
+    with pytest.raises(ValueError, match="pcie_bytes_total"):
+        compare(old, dict(new, runs=[dict(run, pcie_bytes_total=0)]))
+    changed = dict(run, tokens=[7, 8])
+    with pytest.raises(ValueError, match="warming"):
+        compare(dict(old, runs=[run, changed]), dict(new, runs=[run, changed]))
 
 
 def test_nested_host_timers_are_exclusive_and_restore(monkeypatch):

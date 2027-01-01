@@ -70,6 +70,7 @@ class MoEDrive:
         deterministic: bool = False,
     ):
         self.grouped_native = True
+        self.stable_native_order = deterministic
         self.native = None
         if isinstance(layout, NativeLayout):
             from strata_edu.kernels.native_gguf import NativeKernels
@@ -173,7 +174,11 @@ class MoEDrive:
             plan = []
             for eid, slot in experts:
                 for row, pos in refs[eid]:
-                    plan.append((slot, row * top + pos, row * top + ranks[row]))
+                    ref = row * top + pos
+                    # In deterministic mode cache residency must not choose the
+                    # floating-point sum order. Use router rank as the output slot.
+                    dest = ref if self.stable_native_order else row * top + ranks[row]
+                    plan.append((slot, ref, dest))
                     ranks[row] += 1
             self.native.grouped(x, self.cache.arena, self.staging_arena,
                                 self.layout.slot_stride, self.layout.layers[layer],
@@ -284,11 +289,18 @@ class MoEDrive:
 
         out_acc = torch.zeros((W, H), device=self.device, dtype=torch.float32)
 
+        # Scalar benchmark oracle only. Production native dispatch returns above.
+        ordered = [[None] * top_w_f32.shape[1] for _ in range(W)] if (
+            self.native is not None and self.stable_native_order) else None
+
         def _scatter_add(eid: int, y_sub: torch.Tensor) -> None:
             refs = expert_to_refs[eid]
             y_f32 = y_sub.to(device=self.device, dtype=torch.float32)
             for idx_in_sub, (row_i, k_pos) in enumerate(refs):
-                out_acc[row_i].add_(y_f32[idx_in_sub], alpha=float(top_w_f32[row_i, k_pos].item()))
+                if ordered is not None:
+                    ordered[row_i][k_pos] = y_f32[idx_in_sub]
+                else:
+                    out_acc[row_i].add_(y_f32[idx_in_sub], alpha=float(top_w_f32[row_i, k_pos].item()))
 
         # ------------------------------------------------------------------
         # 2. Execute Tier 0 VRAM Hits directly from ExpertCache arena (Triton)
@@ -326,6 +338,10 @@ class MoEDrive:
             self._win_cpu_ms += cpu_ms
             self._win_cpu_jobs += len(cpu_eids)
 
+        if ordered is not None:
+            for row, results in enumerate(ordered):
+                for pos, result in enumerate(results):
+                    out_acc[row].add_(result, alpha=float(top_w_f32[row, pos].item()))
         return out_acc.to(x_norm.dtype)
 
     def close(self) -> None:

@@ -29,12 +29,19 @@ def compare(reference, candidate):
     for field in ("model", "gpu", "torch", "threads", "prompt_ids", "max_new", "slots"):
         if reference[field] != candidate[field]:
             raise ValueError(f"Different {field}")
+    if reference.get("stable_order", False) != candidate.get("stable_order", False):
+        raise ValueError("Different accumulation orders")
     comparisons = []
     for i, (old, new) in enumerate(zip(reference["runs"], candidate["runs"], strict=True)):
         if len(old["tokens"]) != reference["max_new"] or old["finish"] != new["finish"]:
             raise ValueError(f"Run {i}: generation ended early or finish reasons differ")
         if old["tokens"] != new["tokens"]:
             raise ValueError(f"Run {i}: token IDs differ")
+        if reference.get("stable_order") and old["tokens"] != reference["runs"][0]["tokens"]:
+            raise ValueError(f"Run {i}: output changed after warming the cache")
+        for key in ("total_expert_calls", "disk_reads", "pcie_bytes_total"):
+            if old[key] != new[key]:
+                raise ValueError(f"Run {i}: different {key}")
         comparisons.append(dict(run=i, matched_tokens=len(old["tokens"]),
                                 decode_speedup=new["tps"] / old["tps"],
                                 prefill_speedup=old["prefill_ms"] / new["prefill_ms"],
@@ -49,6 +56,7 @@ def main():
     p.add_argument("gguf", type=Path)
     p.add_argument("--output", type=Path, required=True)
     p.add_argument("--scalar", action="store_true", help="Use the original per-expert reference path")
+    p.add_argument("--legacy-order", action="store_true", help="Accumulate hits before misses for historical comparisons")
     p.add_argument("--reference", type=Path, help="Compare tokens and speed with a scalar JSON report")
     p.add_argument("--tokens", type=int, default=128)
     p.add_argument("--repeats", type=int, default=2)
@@ -64,9 +72,10 @@ def main():
         ram_capacity=2048, ram_reserve_mib=4096)
     try:
         e.drive.grouped_native = not args.scalar
+        e.drive.stable_native_order = not args.legacy_order
         ids = e.tokenizer.encode(PROMPT, add_bos=True)
         torch.cuda.synchronize()
-        data = dict(grouped=not args.scalar, model=args.gguf.name, gpu=torch.cuda.get_device_name(),
+        data = dict(grouped=not args.scalar, stable_order=not args.legacy_order, model=args.gguf.name, gpu=torch.cuda.get_device_name(),
                     torch=str(torch.__version__), threads=torch.get_num_threads(),
                     prompt=PROMPT, prompt_ids=ids, max_new=args.tokens, slots=e.cache.slots,
                     load_s=time.perf_counter()-start, runs=[])

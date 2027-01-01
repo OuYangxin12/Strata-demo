@@ -84,3 +84,31 @@ $env:STRATA_TEST_GGUF = $model
 [对照报告](profile_vram_4090d.json) 与上节 8 槽 RAM 实验同提示、相同 16 个输出 token。实配 3199 槽，第一轮实际装入 2928 个专家，第二轮另装入 28 个。关闭探针后重复请求两次，显存命中率均为 100%，没有专家上传。解码中位数 4.05 tok/s，相对 8 槽的 2.80 tok/s 提高约 45%。首次请求含探针，解码 2.15 tok/s，命中率 63.4%。此短序列能够完全驻留，不能外推到长对话。
 
 报告的 summary 是本轮统计，gpu_cache 是累计快照。历史计时字段 gpu_hit（新版名 gpu_resident）记录使用常驻区执行的算子，包括首次写入；判断实际命中应看 summary.vram_hit_pct。未访问主机缓存时 ram_hit_pct 显示 0。staging_mib 包含直接写入常驻槽的上传量。
+
+## 连续生成与分组 Triton 对照
+
+原生 GGUF 默认使用分组计算。每层仍回传一次路由 ID，用于主机查询驻留表和准备缺失的字节。描述符记录有符号槽号、输入路由位置和输出位置。非负槽号指向常驻区，负槽号指向本批暂存区。按唯一缺失专家切批，批内同时执行多个专家的 Gate/Up，再执行 Down，整层完成后由 GPU 读取路由分数并按顺序加权合并。一个专家服务多行时只上传一次。默认确定性模式按 Top-K 排名累加，避免缓存策略改变浮点累加次序。
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --scalar --output .venv/scalar.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --reference .venv/scalar.json --output .venv/grouped.json
+```
+
+两个独立进程分别执行同一 119-token 英文天文提示，连续贪心生成 128 token，再保留专家缓存、清空会话复跑一次。关闭投机解码、前缀复用、检查点与后台换槽，使用 4608 MiB 显存预算、2048 个锁页槽和 4096 MiB 普通内存缓冲。计时不含加载。脚本比较生成 ID、读取次数、专家调用量与上传字节数。两轮均为单次测量，文件系统缓存与 GPU 负载会影响结果。
+
+### 复现历史行为
+
+两个命令都加 `--legacy-order` 可复现先合并显存命中、再合并未命中的旧顺序。[逐专家报告](continuous_scalar.json) 和 [分组报告](continuous_grouped.json) 的首轮分别为 2.45 和 3.69 tok/s，复跑为 2.83 和 4.50 tok/s。两种实现对应轮次均逐 token 一致，且每轮专家请求量与上传字节数一致。但首轮与复跑的续文不同，不宜直接用两轮的耗时差推算缓存收益。
+
+### 固定路由排名的实测结果
+
+[逐专家参考](stable_scalar.json) 与 [分组 Triton](stable_grouped.json) 在同一 RTX 4090 D 上运行。四次请求的 128 个输出 ID 全部一致。每次共 118080 个路由调用，首轮两种实现都读取 13239 个专家、上传 71.56 GB，复跑均读取 8019 个、上传 66.93 GB。
+
+| 轮次 | 逐专家解码 | 分组解码 | 解码加速比 | 预填充耗时变化 | 请求耗时变化 |
+|---|---:|---:|---:|---:|---:|
+| 首轮 | 2.53 tok/s | 4.97 tok/s | 1.96× | 30.86 → 13.94 s | 81.40 → 39.67 s |
+| 复跑 | 3.06 tok/s | 4.61 tok/s | 1.50× | 15.48 → 7.62 s | 57.26 → 35.41 s |
+
+分组执行的首轮和复跑分别提交 7220 和 7048 批投影，每批包括 Gate/Up 和 Down 两次投影调用。显存命中率分别为 47.56% 和 54.34%。本次验证覆盖连续生成 128 token，尚未测量数千 token 的长上下文。数据源为本机 Qwen3.8-Flash-Next GSQ-RCO IQ2_XS，结果不代表其他模型或设备。

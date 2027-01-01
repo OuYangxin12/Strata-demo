@@ -90,7 +90,8 @@ def test_native_real_expert_parity():
 
 @pytest.mark.skipif(not os.getenv("STRATA_TEST_GGUF") or not is_triton_usable("cuda"),
                     reason="Requires STRATA_TEST_GGUF, CUDA and Triton")
-def test_grouped_native_mixed_routes(monkeypatch):
+@pytest.mark.parametrize("stable", [False, True])
+def test_grouped_native_mixed_routes(monkeypatch, stable):
     """Exercise multi-row routing, shared experts, cache hits and staging reuse."""
     from strata_edu.cache.expert_cache import ExpertCache
     from strata_edu.runtime.moe_drive import MoEDrive
@@ -111,7 +112,8 @@ def test_grouped_native_mixed_routes(monkeypatch):
             seen.add(fmt.kind)
             cache = ExpertCache(4, cfg.n_layers, cfg.n_experts, layout, device="cuda")
             cache.warmup_from_profile([(layer, 2), (layer, 6)], store)
-            drive = MoEDrive(cache, store, layout, device="cuda", backend="triton", staging_cap=3)
+            drive = MoEDrive(cache, store, layout, device="cuda", backend="triton",
+                             staging_cap=3, deterministic=stable)
             try:
                 drive.grouped_native = False
                 expected = drive.forward_layer(layer, x, ids, scores)
@@ -128,6 +130,10 @@ def test_grouped_native_mixed_routes(monkeypatch):
                 single = drive.forward_layer(layer, x[:1], ids[:1], scores[:1])
                 assert cache.admissions == 2
                 torch.testing.assert_close(single, expected[:1], rtol=0, atol=0)
+                if stable:
+                    # Same router ranks, different partition between hits and misses.
+                    rerouted = drive.forward_layer(layer, x, ids, scores)
+                    torch.testing.assert_close(rerouted, expected, rtol=0, atol=0)
                 # The two new admissions are now hits; this route requires no staging.
                 hids = torch.tensor([[2, 6, 0, 1]], device="cuda")
                 weights = scores[:1, :4]
