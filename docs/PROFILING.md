@@ -92,8 +92,8 @@ $env:STRATA_TEST_GGUF = $model
 ```powershell
 $env:OMP_NUM_THREADS = "4"
 $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --scalar --output .venv/scalar.json
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --reference .venv/scalar.json --output .venv/grouped.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --scalar --output .venv/scalar.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --reference .venv/scalar.json --output .venv/grouped.json
 ```
 
 两个独立进程分别执行同一 119-token 英文天文提示，连续贪心生成 128 token，再保留专家缓存、清空会话复跑一次。关闭投机解码、前缀复用、检查点与后台换槽，使用 4608 MiB 显存预算、2048 个锁页槽和 4096 MiB 普通内存缓冲。计时不含加载。脚本比较生成 ID、读取次数、专家调用量与上传字节数。两轮均为单次测量，文件系统缓存与 GPU 负载会影响结果。
@@ -120,10 +120,10 @@ $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
 ```powershell
 $env:OMP_NUM_THREADS = "4"
 $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --sync-dma --output .venv/sync.json
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --paired-dma --reference .venv/sync.json --output .venv/async.json
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --sync-dma --output .venv/sync512.json
-.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --reference .venv/sync512.json --output .venv/async512.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --sync-dma --output .venv/sync.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --paired-dma --reference .venv/sync.json --output .venv/async.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --tokens 512 --repeats 1 --sync-dma --output .venv/sync512.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --static-cache --split-decode --tokens 512 --repeats 1 --reference .venv/sync512.json --output .venv/async512.json
 ```
 
 ### 128 token 交叉测试
@@ -151,3 +151,38 @@ $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
 | 异步 | 22.01 s | 141.86 s | 3.609 tok/s | 163.88 s |
 
 本次解码吞吐增加 1.37%，解码节省 1.94 s，预填充增加 3.57 s，整次请求慢 1.01%。单次独立进程测量无法确认稳定提速。该负载使用 119 token 输入，验证范围仅覆盖持续输出 512 token，未覆盖数千 token 的长提示。
+
+## 分层缓存与单 token 调度
+
+使用原生专家、按 MiB 设置显存缓存、未指定预热文件且每层至少可分到一个槽时，运行时按层均分常驻槽位。每个路由窗口将该层历史热度乘以 0.95，再按路由出现次数加分。优先准入最热的未命中专家，保留当前窗口所有命中项。只有新专家更热时才替换满槽。利用当前请求的上传完成替换，停用周期性全局换槽。此时 `adapt_every=0` 仍允许按需准入。可用 `--static-cache` 或 `adaptive_cache=False` 恢复原缓存策略。
+
+单行、路由 ID 互异、按路由排名累加且 top-k 不超过暂存容量时，直接按排名生成描述符，在计算流提交上传与一次分组投影，省去通用路由字典和跨流事件。多行或不满足条件的请求继续走通用分组路径。可用 `--split-decode` 关闭单行快速路径。原生存储现在从 GGUF 内存映射直接拷贝到目标主存，省去切片拼接和再次复制到锁页内存的步骤。
+
+### 复现
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
+.\.venv\Scripts\python.exe examples/bench_dispatch.py $model
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --static-cache --split-decode --output .venv/direct.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --reference .venv/direct.json --output .venv/adaptive.json
+```
+
+`bench_dispatch.py` 使用第 0 层真实权重、固定随机输入、5 个显存命中和 5 个锁页主存命中。拆分和合并各测 200 次，主机调用中位耗时从 287.30 µs 降到 186.25 µs（下降 35.2%），结果逐元素相同。计时包括路由回读、Python 调度及 CUDA API 等待，排除末尾 GPU 同步。该测试固定缓存，不计淘汰决策和 GGUF 读取。
+
+[第一个阶段的 128 token 测试](cache_128.json) 仅启用分层缓存（提交 `0d32be8`）。与[原始异步首轮](dma_async.json) 输出一致，命中率从 47.56% 升到 63.66%，但 GGUF 读取次数从 13239 增到 17683，解码从 3.96 降至 3.53 tok/s。
+
+### RTX 4090 D 连续生成 512 token
+
+Qwen3.8-Flash-Next GSQ-RCO IQ2_XS，119 token 提示，固定路由排名，3199 个显存槽，2048 个锁页主存槽和 4096 MiB 普通内存缓冲。各方案在独立进程运行一次，计时不含加载。各轮输出的 512 个 ID 完全相同，均有 302400 次专家调用。命中率和传输量覆盖整个请求。GGUF 读取统计表示映射切片读取次数，其中可能包含操作系统文件缓存命中。
+
+| 方案 | 显存命中率 | 上传 GB | GGUF 读取 | 投影批次 | 解码 tok/s | 请求秒数 |
+|---|---:|---:|---:|---:|---:|---:|
+| [上一版异步基线](dma_async_512.json) | 43.14% | 229.24 | 29688 | 49276 | 3.609 | 163.88 |
+| [直接读取，静态缓存和拆分投影](direct_512.json) | 43.14% | 229.24 | 29688 | 49276 | 4.595 | 125.05 |
+| [直接读取，分层缓存和自适应分组](adaptive_512.json) | 68.84% | 119.86 | 45591 | 25961 | 4.544 | 123.54 |
+| [提高替换门槛的实验](guarded_512.json) | 66.45% | 129.80 | 36269 | 25969 | 4.443 | 128.58 |
+
+相对上一版，默认方案解码吞吐增加 25.9%，总耗时减少 24.6%，上传量减少 47.7%。单行合并触发 24576 次，PyTorch 峰值分配约 17832 MiB。直接读取对照已达到相近速度。新增分层缓存和分组合并后，解码比直接读取对照慢 1.1%，预填充从 13.64 s 缩短到 10.86 s，总耗时减少 1.2%。单轮测量无法确认这些小差异能稳定复现。
+
+默认方案替换 63239 次，主存未命中增多。额外实验将热度衰减系数改为 0.98，要求新专家热度至少为 1.5 且超过被替换者的 1.5 倍。替换降至 14190 次，但命中率和实测吞吐均下降，因此未采用。该测试覆盖持续生成 512 token，未测量数千 token 的长提示。
