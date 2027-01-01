@@ -112,3 +112,42 @@ $model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
 | 复跑 | 3.06 tok/s | 4.61 tok/s | 1.50× | 15.48 → 7.62 s | 57.26 → 35.41 s |
 
 分组执行的首轮和复跑分别提交 7220 和 7048 批投影，每批包括 Gate/Up 和 Down 两次投影调用。显存命中率分别为 47.56% 和 54.34%。本次验证覆盖连续生成 128 token，尚未测量数千 token 的长上下文。数据源为本机 Qwen3.8-Flash-Next GSQ-RCO IQ2_XS，结果不代表其他模型或设备。
+
+## 独立 DMA 流与双缓冲
+
+原生分组路径在独立 CUDA 流上上传专家。空闲缓存槽直接接收权重，其余权重按批交替写入两块 16 槽缓冲区。计算流可以先执行命中专家，等上传完成事件后再执行未命中专家。每块缓冲区在 Down 投影之后记录消费完成事件，上传流在重写前等待该事件。全命中时跳过上传。CPU 仍需逐层获取路由 ID、读取 GGUF 和准备锁页内存。
+
+```powershell
+$env:OMP_NUM_THREADS = "4"
+$model = (Get-ChildItem ../Strata/models/Qwen38-IQ2_XS/*00001*.gguf).FullName
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --sync-dma --output .venv/sync.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --paired-dma --reference .venv/sync.json --output .venv/async.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --sync-dma --output .venv/sync512.json
+.\.venv\Scripts\python.exe examples/bench_continuous.py $model --tokens 512 --repeats 1 --reference .venv/sync512.json --output .venv/async512.json
+```
+
+### 128 token 交叉测试
+
+沿用上节固定路由排名、同一提示和缓存配置，RTX 4090 D 分配了 3199 个常驻槽。[同步基线](dma_sync.json) 采自改动前的分组实现。[异步报告](dma_async.json) 包含首轮、复跑和三次追加对照。七次请求均生成完全相同的 128 个 token ID。独立进程首轮请求耗时从 74.58 s 降到 49.46 s，复跑从 33.94 s 变为 34.00 s。首轮对文件缓存和初始化敏感。
+
+为减少进程间干扰，取异步报告的复跑及追加对照，顺序为异步、同步、同步、异步。每轮重置会话，保留模型和专家缓存。每轮均有 118080 次专家调用、8019 次 GGUF 专家读取和 66.93 GB 逻辑上传量。吞吐按总输出量除以总解码时间计算。
+
+| 调度 | 两次解码速度 (tok/s) | 合计吞吐 (tok/s) | 平均预填充 | 平均请求耗时 |
+|---|---|---:|---:|---:|
+| 同步 | 4.511、4.519 | 4.515 | 7.720 s | 36.071 s |
+| 异步 | 4.789、4.439 | 4.607 | 7.409 s | 35.191 s |
+
+异步解码吞吐提高 2.0%，平均请求耗时降低 2.4%。单轮波动超过平均收益。独立进程的 PyTorch 峰值分配增加约 24 MiB。同进程同步对照保留第二块缓冲区。
+
+复跑中异步路径提交 6930 批上传。拆开命中和未命中专家后，投影批次从 7048 增至 13243。单 token 每层只选 10 个专家，最多一批上传，重叠机会主要来自已命中专家的计算。多行预填充更容易跨批重叠。用 `examples/profile_experts.py` 的 `cuda_ms.h2d_group_overlap` 查看上传与投影的 CUDA 事件区间交集，该计数可能包含提交间隙，不能直接换算为节省的时间。
+
+### 连续生成 512 token
+
+[同步报告](dma_sync_512.json) 与 [异步报告](dma_async_512.json) 各使用一个新进程，依次运行一次。两次均达到长度上限，512 个输出 ID 逐个相同，前 128 个也与短测一致。两次均有 302400 次专家调用、29688 次 GGUF 专家读取、229.24 GB 逻辑上传量，显存命中率 43.14%。异步运行提交 25378 批上传，复用缓冲区 25376 次。
+
+| 调度 | 预填充 | 解码 | 解码吞吐 | 请求总耗时 |
+|---|---:|---:|---:|---:|
+| 同步 | 18.44 s | 143.80 s | 3.561 tok/s | 162.23 s |
+| 异步 | 22.01 s | 141.86 s | 3.609 tok/s | 163.88 s |
+
+本次解码吞吐增加 1.37%，解码节省 1.94 s，预填充增加 3.57 s，整次请求慢 1.01%。单次独立进程测量无法确认稳定提速。该负载使用 119 token 输入，验证范围仅覆盖持续输出 512 token，未覆盖数千 token 的长提示。
