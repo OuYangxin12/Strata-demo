@@ -86,22 +86,29 @@ class NativeExpertStore(ExpertStore):
         if not 0 <= layer < self.n_layers or not 0 <= expert < self.n_experts:
             raise IndexError(f"Invalid expert {layer}/{expert}")
         fmt = self.layout.layers[layer]
-        raw = bytearray()
+        # Copy each mapped slice straight into its final host allocation.
+        # No mmap slice bytes, concatenation buffer or second pinning copy.
+        blob = torch.empty(fmt.nbytes, dtype=torch.uint8, pin_memory=self.pin_memory)
+        dst = memoryview(blob.numpy())
+        offset = 0
         for role in ("gate", "up", "down"):
             name = f"blk.{layer}.ffn_{role}_exps.weight"
             owner = self.reader._tensor_owner[name]
             info = owner.tensors[name]
             size = info.nbytes // self.n_experts
             start = owner.data_start + info.offset + expert * size
-            raw.extend(owner._mm[start:start + size])
-        if len(raw) != fmt.nbytes:
+            if start + size > len(owner._mm):
+                raise EOFError(f"Truncated GGUF expert {layer}/{expert}")
+            dst[offset:offset + size] = memoryview(owner._mm)[start:start + size]
+            offset += size
+        if offset != fmt.nbytes:
             raise EOFError(f"Truncated GGUF expert {layer}/{expert}")
         self.stats.disk_reads += 1
-        self.stats.disk_bytes_read += len(raw)
-        return torch.frombuffer(raw, dtype=torch.uint8)
+        self.stats.disk_bytes_read += offset
+        return blob
 
     def _alloc_host_blob(self, src):
-        return src.pin_memory() if self.pin_memory else src
+        return src.pin_memory() if self.pin_memory and not src.is_pinned() else src
 
     def close(self):
         self._reserve.clear()

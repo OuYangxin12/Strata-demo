@@ -46,6 +46,7 @@ def test_native_storage_without_conversion(monkeypatch):
         assert store.reserve_used == original.numel()
         assert torch.equal(store.get_blob(1, 0), original)
         assert store.reserve_hits == 1 and store.stats.disk_reads == 2
+        assert store.stats.disk_bytes_read == sum(fmt.nbytes for fmt in layout.layers)
         store.get_blob(1, 1)
         assert not store.is_in_ram(0, 1)
         assert store.reserve_used <= store.reserve_limit
@@ -150,6 +151,20 @@ def test_grouped_native_mixed_routes(monkeypatch, stable):
                     # Same router ranks, different partition between hits and misses.
                     rerouted = drive.forward_layer(layer, x, ids, scores)
                     torch.testing.assert_close(rerouted, expected, rtol=0, atol=0)
+                if stable:
+                    # One bank fits two hits and a miss. Compare with split DMA.
+                    small = torch.tensor([[2, 6, 7]], device="cuda")
+                    drive.adaptive_grouping = False
+                    split = drive.forward_layer(layer, x[:1], small, scores[:1, :3])
+                    drive.adaptive_grouping = True
+                    groups = drive.stats.grouped_batches
+                    merged = drive.forward_layer(layer, x[:1], small, scores[:1, :3])
+                    assert drive.stats.grouped_batches == groups + 1
+                    assert drive.stats.single_groups == 1
+                    torch.testing.assert_close(merged, split, atol=0, rtol=0)
+                    repeated = torch.tensor([[2, 2, 7]], device="cuda")
+                    drive.forward_layer(layer, x[:1], repeated, scores[:1, :3])
+                    assert drive.stats.single_groups == 1
                 # The two new admissions are now hits; this route requires no staging.
                 hids = torch.tensor([[2, 6, 0, 1]], device="cuda")
                 weights = scores[:1, :4]

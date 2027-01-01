@@ -608,6 +608,7 @@ class StrataEngine:
                 "async_dma": self.drive.async_dma and self.drive.grouped_native,
                 "dma_batches": self.drive.stats.dma_batches,
                 "dma_reuses": self.drive.stats.dma_reuses,
+                "single_groups": self.drive.stats.single_groups,
                 "grouped_batches": self.drive.stats.grouped_batches,
                 "plan_reason": self.drive.plan.reason,
                 "cpu_miss_enabled": self.drive.miss_pool.cpu_miss_enabled,

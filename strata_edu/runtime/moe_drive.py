@@ -45,6 +45,7 @@ from strata_edu.storage.native_experts import NativeLayout
 class MoEDriveStats:
     total_expert_calls: int = 0
     grouped_batches: int = 0
+    single_groups: int = 0
     dma_batches: int = 0
     dma_reuses: int = 0
     vram_hit_calls: int = 0
@@ -76,6 +77,7 @@ class MoEDrive:
         async_dma: bool = True,
     ):
         self.grouped_native = True
+        self.adaptive_grouping = True
         self.stable_native_order = deterministic
         self.native = None
         if isinstance(layout, NativeLayout):
@@ -175,6 +177,41 @@ class MoEDrive:
                 destinations.append((self.cache.arena, slot))
             self.stats.pcie_bytes_total += host_blob.numel()
         return destinations
+
+    def _single_group(self, layer, x, weights, ids, record_heat):
+        """One projection group for a unique top-k that fits in one bank.
+
+        The blocking route read in forward_layer has drained the previous
+        compute work (including its DMA waits). Keep copies on this stream
+        when there is no next chunk to pipeline.
+        """
+        cache = self.cache
+        if record_heat:
+            cache.record_routing(layer, ids)
+        slots = [cache.slot_of(layer, eid) for eid in ids]
+        missing = [i for i, slot in enumerate(slots) if slot == NOT_RESIDENT]
+        n = len(missing)
+        top = len(ids)
+        cache.stats.hits += top - n
+        cache.stats.misses += n
+        self.stats.total_expert_calls += top
+        self.stats.vram_hit_calls += top - n
+        self.stats.pcie_miss_calls += n
+        self._win_total_misses += n
+        if n:
+            misses = [ids[i] for i in missing]
+            admission = cache.plan_admission(layer, misses, set(ids)) if cache.layer_admission else None
+            locations = self._upload_chunk(layer, misses, admission=admission)
+            for pos, (arena, slot) in zip(missing, locations):
+                slots[pos] = slot if arena is cache.arena else -1 - slot
+        plan = self.native.upload_plan([(slot, i, i) for i, slot in enumerate(slots)])
+        parts = torch.empty((top, x.shape[1] + 4), dtype=torch.float32, device=x.device)
+        x = x.contiguous()
+        self.native.grouped(x, cache.arena, self.staging_arena, self.layout.slot_stride,
+                            self.layout.layers[layer], plan, weights.contiguous(), parts)
+        self.stats.grouped_batches += 1
+        self.stats.single_groups += 1
+        return self.native.combine(x, parts, top)
 
     def _grouped_layer(self, layer, x, weights, refs, hits, misses):
         x, weights = x.contiguous(), weights.contiguous()
@@ -300,6 +337,12 @@ class MoEDrive:
         top_idx_cpu = top_idx.detach().to("cpu").tolist()
         top_w_f32 = top_weights.detach().to(device=self.device, dtype=torch.float32)
 
+        if (W == 1 and self.native is not None and self.grouped_native
+                and self.adaptive_grouping and self.stable_native_order):
+            ids = top_idx_cpu[0]
+            if len(ids) <= self.staging_cap and len(set(ids)) == len(ids):
+                return self._single_group(layer_idx, x_norm, top_w_f32, ids, record_heat)
+
         # Group (row_idx, k_pos) by unique expert_id so each expert runs ONCE per window
         expert_to_refs: Dict[int, List[Tuple[int, int]]] = defaultdict(list)
         all_routed_eids: List[int] = []
@@ -324,12 +367,12 @@ class MoEDrive:
                 self.cache.stats.misses += len(expert_to_refs[eid])
             self.stats.total_expert_calls += len(expert_to_refs[eid])
 
-        pcie_eids, cpu_eids = self._split_misses(miss_eids)
         self._win_total_misses += len(miss_eids)
         if self.native is not None and self.grouped_native:
             return self._grouped_layer(layer_idx, x_norm, top_w_f32, expert_to_refs, hit_list, miss_eids)
 
         # ------------------------------------------------------------------
+        pcie_eids, cpu_eids = self._split_misses(miss_eids)
         # 1. Dispatch CPU-Miss Pool FIRST so CPU runs concurrently with GPU!
         # ------------------------------------------------------------------
         t_cpu0 = time.perf_counter()
