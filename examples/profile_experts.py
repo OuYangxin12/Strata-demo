@@ -68,6 +68,9 @@ class Trace:
         watch = self.watch
         watch(stack, e.drive, "forward_layer", "dispatch_merge")
         watch(stack, e.store, "get_blob", "store")
+        if e.drive.native is not None:
+            watch(stack, e.store, "take_for_gpu", "store")
+            watch(stack, e.store, "prefetch", "prefetch_submit")
         watch(stack, e.store, "_put_ram", "ram_insert")
         watch(stack, gguf_io.GGUFReader, "read_3d_slice_f32", "mapped_slice")
         watch(stack, gguf_io, "dequantize_ggml",
@@ -172,6 +175,7 @@ def main():
     parser.add_argument("--prompt", default="Hello")
     parser.add_argument("--tokens", type=int, default=3)
     parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
+    parser.add_argument("--no-prefetch", action="store_true", help="Read experts on the driver thread")
     parser.add_argument("--independent-cache", action="store_true", help="Retain host copies of GPU admissions")
     parser.add_argument("--static-cache", action="store_true", help="Disable native per-layer admission")
     parser.add_argument("--split-decode", action="store_true", help="Disable single-token group merging")
@@ -198,7 +202,8 @@ def main():
     start = perf_counter()
     e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
         async_dma=not args.sync_dma, adaptive_cache=not args.static_cache,
-        coordinate_cache=not args.independent_cache, native_experts=args.native_experts,
+        coordinate_cache=not args.independent_cache, prefetch_experts=not args.no_prefetch,
+        native_experts=args.native_experts,
         vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:
@@ -209,6 +214,8 @@ def main():
         e.drive.adaptive_grouping = not args.split_decode
         frac = e.drive.miss_pool.cur_pcie_frac
         report = dict(model=args.gguf.name, async_dma=e.drive.async_dma,
+                      coordinate_cache=e.drive.coordinate_cache and e.cache.layer_admission,
+                      prefetch_experts=e.drive.prefetch_experts,
                       adaptive_cache=e.cache.layer_admission, adaptive_grouping=e.drive.adaptive_grouping,
                       vram_cache_mib=args.vram_cache_mib, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                       prompt=args.prompt, prompt_ids=ids, tokens=args.tokens, slots=e.cache.slots,

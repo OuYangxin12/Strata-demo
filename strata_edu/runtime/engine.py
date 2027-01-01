@@ -122,6 +122,7 @@ class StrataEngine:
         async_dma: bool = True,
         adaptive_cache: bool = True,
         coordinate_cache: bool = True,
+        prefetch_experts: bool = True,
     ) -> "StrataEngine":
         total = cfg.total_expert_pairs
         n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
@@ -154,6 +155,7 @@ class StrataEngine:
             explicit_pcie_frac=explicit_pcie_frac,
             deterministic=deterministic,
         )
+        drive.prefetch_experts = prefetch_experts and drive.native is not None
         if (adaptive_cache and drive.native is not None and cache.fill_on_miss
                 and not cache.admissions and profile_path is None and n_slots >= cfg.n_layers):
             cache.layer_admission = True
@@ -241,6 +243,7 @@ class StrataEngine:
         async_dma: bool = True,
         adaptive_cache: bool = True,
         coordinate_cache: bool = True,
+        prefetch_experts: bool = True,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -280,6 +283,7 @@ class StrataEngine:
             async_dma=async_dma,
             adaptive_cache=adaptive_cache and native_experts,
             coordinate_cache=coordinate_cache,
+            prefetch_experts=prefetch_experts,
             vram_cache_mib=vram_cache_mib,
             vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
@@ -613,6 +617,7 @@ class StrataEngine:
                 "async_dma": self.drive.async_dma and self.drive.grouped_native,
                 "dma_batches": self.drive.stats.dma_batches,
                 "dma_reuses": self.drive.stats.dma_reuses,
+                "prefetch_experts": self.drive.prefetch_experts and self.drive.grouped_native,
                 "single_groups": self.drive.stats.single_groups,
                 "grouped_batches": self.drive.stats.grouped_batches,
                 "plan_reason": self.drive.plan.reason,

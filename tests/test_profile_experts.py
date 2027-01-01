@@ -32,6 +32,12 @@ def test_continuous_report_rejects_unmatched_work():
     assert compare(dict(old, grouped=True), adaptive)[0]["matched_tokens"] == 2
     with pytest.raises(ValueError, match="total_expert_calls"):
         compare(old, dict(adaptive, runs=[dict(run, total_expert_calls=1)]))
+    coordinated = dict(new, coordinate_cache=True, runs=[dict(run, disk_reads=5)])
+    assert compare(new, coordinated)[0]["matched_tokens"] == 2
+    with pytest.raises(ValueError, match="disk_reads"):
+        compare(coordinated, dict(coordinated, prefetch_experts=True, runs=[run]))
+    with pytest.raises(ValueError, match="pcie_bytes_total"):
+        compare(new, dict(coordinated, runs=[dict(run, pcie_bytes_total=0)]))
     changed = dict(run, tokens=[7, 8])
     with pytest.raises(ValueError, match="warming"):
         compare(dict(old, runs=[run, changed]), dict(new, runs=[run, changed]))

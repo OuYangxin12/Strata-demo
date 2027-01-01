@@ -27,7 +27,7 @@ def compare(reference, candidate):
     dma_comparison = (reference["grouped"] and not reference.get("async_dma", False)
                       and candidate.get("async_dma", False))
     policy_change = any(reference.get(k, False) != candidate.get(k, False)
-                        for k in ("adaptive_cache", "adaptive_grouping", "coordinate_cache"))
+                        for k in ("adaptive_cache", "adaptive_grouping", "coordinate_cache", "prefetch_experts"))
     if not candidate["grouped"] or (reference["grouped"] and not (dma_comparison or policy_change)):
         raise ValueError("Expected a grouped candidate and different execution policies")
     for field in ("model", "gpu", "torch", "threads", "prompt_ids", "max_new", "slots"):
@@ -64,6 +64,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("gguf", type=Path)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--no-prefetch", action="store_true", help="Read all experts on the driver thread")
     p.add_argument("--independent-cache", action="store_true", help="Retain host copies of GPU admissions")
     p.add_argument("--static-cache", action="store_true", help="Keep the initial fill-on-miss slots")
     p.add_argument("--split-decode", action="store_true", help="Disable the single-token fast path")
@@ -92,13 +93,14 @@ def main():
         adaptive_cache=not (args.static_cache or args.scalar or args.legacy_order),
         ram_capacity=2048, ram_reserve_mib=4096)
     try:
+        e.drive.prefetch_experts = not (args.no_prefetch or args.scalar)
         e.drive.coordinate_cache = e.cache.layer_admission and not args.independent_cache
         e.drive.grouped_native = not args.scalar
         e.drive.adaptive_grouping = not (args.split_decode or args.scalar or args.legacy_order)
         e.drive.stable_native_order = not args.legacy_order
         ids = e.tokenizer.encode(PROMPT, add_bos=True)
         torch.cuda.synchronize()
-        data = dict(coordinate_cache=e.drive.coordinate_cache,
+        data = dict(prefetch_experts=e.drive.prefetch_experts, coordinate_cache=e.drive.coordinate_cache,
                     adaptive_cache=e.cache.layer_admission, adaptive_grouping=e.drive.adaptive_grouping,
                     async_dma=e.drive.async_dma, grouped=not args.scalar, stable_order=not args.legacy_order, model=args.gguf.name, gpu=torch.cuda.get_device_name(),
                     torch=str(torch.__version__), threads=torch.get_num_threads(),
@@ -127,6 +129,7 @@ def main():
                        text=e.tokenizer.decode(r.output_tokens, skip_special=True),
                        hit_rate=r.vram_hit_rate, peak_mib=torch.cuda.max_memory_allocated()/2**20)
             for group, key in [("drive", "pcie_bytes_total"), ("tier1_2_store", "disk_reads"),
+                               ("tier1_2_store", "prefetched"), ("tier1_2_store", "prefetch_ready"),
                                ("tier1_2_store", "gpu_bypasses"), ("tier1_2_store", "ram_hits"),
                                ("tier0_vram_cache", "replacements"), ("drive", "single_groups"),
                                ("drive", "dma_batches"), ("drive", "dma_reuses"),

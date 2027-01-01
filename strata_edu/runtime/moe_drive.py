@@ -79,6 +79,7 @@ class MoEDrive:
         self.grouped_native = True
         self.adaptive_grouping = True
         self.coordinate_cache = True
+        self.prefetch_experts = True
         self.stable_native_order = deterministic
         self.native = None
         if isinstance(layout, NativeLayout):
@@ -167,6 +168,8 @@ class MoEDrive:
             stage = self.staging_arena
         stride = self.layout.slot_stride
         destinations = []
+        if self.prefetch_experts and self.native is not None and self.grouped_native:
+            self.store.prefetch(layer_idx, chunk)
         for stage_slot, eid in enumerate(chunk):
             if self.coordinate_cache and admission and eid in admission:
                 host_blob = self.store.take_for_gpu(layer_idx, eid)

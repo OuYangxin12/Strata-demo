@@ -1,5 +1,6 @@
 """Native GGUF regression tests. Set STRATA_TEST_GGUF to enable real-weight parity."""
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -97,6 +98,49 @@ def test_native_real_expert_parity():
                     actual = kernels.expert(x, blob, fmt)
                     torch.testing.assert_close(actual, expected, atol=1e-4, rtol=1e-4)
             assert seen == {"IQ1_M", "IQ2_S", "IQ2_XXS"}
+
+
+def test_bounded_prefetch_and_shutdown(monkeypatch):
+    import strata_edu.storage.native_experts as module
+
+    closed = []
+    monkeypatch.setattr(module, "ShardedGGUFReader",
+                        lambda path: SimpleNamespace(close=lambda: closed.append(True)))
+    cfg = SimpleNamespace(n_layers=1, n_experts=12)
+    store = NativeExpertStore(None, cfg, SimpleNamespace(slot_stride=1), 2, False, 2)
+    started, release = threading.Event(), threading.Event()
+    driver = threading.get_ident()
+
+    def load(layer, eid):
+        assert not closed
+        if eid == 6:
+            assert threading.get_ident() != driver
+            started.set()
+            assert release.wait(5)
+        if eid == 11:
+            raise EOFError("truncated")
+        return torch.tensor([eid], dtype=torch.uint8)
+
+    monkeypatch.setattr(store, "_load_mapped", load)
+    with store:
+        for eid in (4, 5, 7):
+            store.get_blob(0, eid)
+        store.prefetch(0, [0, 1, 2, 3, 4, 5, 6, 7])
+        assert started.wait(5)
+        try:
+            assert list(store._pending) == [(0, 6)]
+            store.prefetch(0, list(range(12)))
+            assert len(store._pending) == 4
+            assert store.get_blob(0, 5).item() == 5
+        finally:
+            release.set()
+        assert store.take_for_gpu(0, 6).item() == 6
+        assert store.get_blob(0, 8).item() == 8
+        assert store.prefetched == 2 and store.stats.disk_reads == 5
+        store.prefetch(0, [0, 1, 11])
+        with pytest.raises(EOFError, match="truncated"):
+            store.get_blob(0, 11)
+    assert closed == [True] and not store._pending and store._pool is None
 
 
 @pytest.mark.skipif(not os.getenv("STRATA_TEST_GGUF") or not is_triton_usable("cuda"),
