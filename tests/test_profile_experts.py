@@ -5,10 +5,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from examples.profile_experts import Trace, main
+from examples.profile_experts import Trace, main, overlap_ms
 from examples.bench_continuous import compare
 from strata_edu.kernels.ops import is_triton_usable
 from strata_edu.loaders.qwen38_gguf import write_synthetic_qwen38_gguf
+
+
+def test_copy_compute_overlap():
+    assert overlap_ms([(1, 4), (6, 7)], [(0, 2), (3, 6.5)]) == 2.5
+    assert overlap_ms([(1, 2)], [(2, 4)]) == 0
 
 
 def test_continuous_report_rejects_unmatched_work():
@@ -18,6 +23,7 @@ def test_continuous_report_rejects_unmatched_work():
                max_new=2, slots=1, grouped=False, stable_order=True, runs=[run])
     new = dict(old, grouped=True, runs=[dict(run, tps=4)])
     assert compare(old, new)[0]["decode_speedup"] == 2
+    assert compare(dict(old, grouped=True), dict(new, async_dma=True))[0]["decode_speedup"] == 2
     with pytest.raises(ValueError, match="token IDs"):
         compare(old, dict(new, runs=[dict(run, tokens=[1, 3])]))
     with pytest.raises(ValueError, match="pcie_bytes_total"):

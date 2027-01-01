@@ -16,6 +16,21 @@ from strata_edu.loaders import gguf_io, qwen38_gguf
 from strata_edu.runtime.engine import StrataEngine
 
 
+def overlap_ms(transfers, groups):
+    """Intersect two sorted lists of non-overlapping CUDA event intervals."""
+    i = j = 0
+    total = 0.
+    while i < len(transfers) and j < len(groups):
+        a, b = transfers[i]
+        c, d = groups[j]
+        total += max(0., min(b, d) - max(a, c))
+        if b <= d:
+            i += 1
+        else:
+            j += 1
+    return total
+
+
 class Trace:
     """Exclusive host time on the driver thread; device intervals are separate."""
 
@@ -78,6 +93,12 @@ class Trace:
         times = Counter()
         for name, a, b in self.events:
             times[name] += a.elapsed_time(b)
+        if times["h2d"] and times["grouped_experts"]:
+            origin = self.events[0][1]
+            def intervals(label):
+                return [(origin.elapsed_time(a), origin.elapsed_time(b))
+                        for name, a, b in self.events if name == label]
+            times["h2d_group_overlap"] = overlap_ms(intervals("h2d"), intervals("grouped_experts"))
         return dict(times)
 
 
@@ -151,6 +172,7 @@ def main():
     parser.add_argument("--prompt", default="Hello")
     parser.add_argument("--tokens", type=int, default=3)
     parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
+    parser.add_argument("--sync-dma", action="store_true", help="Use one staging buffer on the compute stream")
     parser.add_argument("--ram-capacity", type=int, default=2048)
     vram = parser.add_mutually_exclusive_group()
     vram.add_argument("--vram-slots", type=int)
@@ -172,7 +194,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
     e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
-        native_experts=args.native_experts, vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
+        async_dma=not args.sync_dma, native_experts=args.native_experts,
+        vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:
         torch.cuda.synchronize()
@@ -180,7 +203,8 @@ def main():
         if not ids or len(ids) + args.tokens > 128:
             parser.error("use a nonempty prompt and at most 128 tokens total")
         frac = e.drive.miss_pool.cur_pcie_frac
-        report = dict(model=args.gguf.name, vram_cache_mib=args.vram_cache_mib, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
+        report = dict(model=args.gguf.name, async_dma=e.drive.async_dma,
+                      vram_cache_mib=args.vram_cache_mib, native_experts=args.native_experts, gpu=torch.cuda.get_device_name(), torch=torch.__version__,
                       prompt=args.prompt, prompt_ids=ids, tokens=args.tokens, slots=e.cache.slots,
                       ram_capacity=e.store.ram_capacity, threads=torch.get_num_threads(),
                       workers=e.drive.cpu_pool.n_workers, load_s=perf_counter()-start, runs=[])
