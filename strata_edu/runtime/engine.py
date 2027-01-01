@@ -120,6 +120,7 @@ class StrataEngine:
         tokenizer: Optional[TokenizerLike],
         vram_cache_mib: Optional[int] = None,
         async_dma: bool = True,
+        adaptive_cache: bool = True,
     ) -> "StrataEngine":
         total = cfg.total_expert_pairs
         n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
@@ -152,6 +153,10 @@ class StrataEngine:
             explicit_pcie_frac=explicit_pcie_frac,
             deterministic=deterministic,
         )
+        if (adaptive_cache and drive.native is not None and cache.fill_on_miss
+                and not cache.admissions and profile_path is None and n_slots >= cfg.n_layers):
+            cache.layer_admission = True
+            cache.heat_decay = 0.95
         return cls(
             cfg=cfg,
             model=model,
@@ -232,6 +237,7 @@ class StrataEngine:
         ram_reserve_mib: int = 0,
         vram_cache_mib: Optional[int] = None,
         async_dma: bool = True,
+        adaptive_cache: bool = True,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -269,6 +275,7 @@ class StrataEngine:
             store=store,
             dev=dev,
             async_dma=async_dma,
+            adaptive_cache=adaptive_cache and native_experts,
             vram_cache_mib=vram_cache_mib,
             vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
@@ -523,7 +530,7 @@ class StrataEngine:
                 anchor = res.preds[commit.rows - 1]
 
                 # Online adaptive hot/cold VRAM swapping
-                if adapt_every > 0 and (decode_steps % adapt_every == 0):
+                if not self.cache.layer_admission and adapt_every > 0 and (decode_steps % adapt_every == 0):
                     self.cache.adapt_tick(self.store, max_swaps=adapt_max_swaps)
 
             self.cache.apply_pending_swaps(block=False)
@@ -581,6 +588,8 @@ class StrataEngine:
                 "admissions": self.cache.admissions,
                 "hits": self.cache.stats.hits,
                 "misses": self.cache.stats.misses,
+                "layer_admission": self.cache.layer_admission,
+                "replacements": self.cache.replacements,
                 "hit_rate": round(self.cache.stats.hit_rate, 4),
                 "swaps_scheduled": self.cache.stats.swaps_scheduled,
                 "swaps_committed": self.cache.stats.swaps_committed,

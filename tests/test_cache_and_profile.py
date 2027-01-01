@@ -119,3 +119,23 @@ def test_demand_cache_respects_warmup_loans_and_fallback():
     assert cache.slot_of(1, 2) == 0
     assert torch.equal(cache._slot_view(2), store.get_blob(0, 4))
     assert cache.resident_count == 3
+
+
+def test_layer_admission_protects_routes_and_borrowed_slots():
+    layout = ExpertBlobLayout.create(hidden_dim=64, inter_dim=64, group_size=32)
+    cache = ExpertCache(4, 2, 6, layout)
+    blob = torch.zeros(layout.slot_stride, dtype=torch.uint8)
+    cache.record_routing(1, [0, 1, 2, 2])
+    plan = cache.plan_admission(1, [0, 1, 2], {0, 1, 2})
+    assert plan == {2: 2, 0: 3}
+    for eid in plan:
+        cache.admit(1, eid, blob, torch.Tensor.copy_, plan)
+    cache.record_routing(1, [0, 3, 3, 3])
+    plan = cache.plan_admission(1, [3], {0, 3})
+    assert plan == {3: 2}
+    cache.admit(1, 3, blob, torch.Tensor.copy_, plan)
+    assert cache.slot_of(1, 2) == NOT_RESIDENT
+    assert cache.slot_of(1, 0) == 3 and cache.replacements == 1
+    assert cache.plan_admission(1, [1], {1}) == {}
+    cache.lend_slots(1)
+    assert cache.plan_admission(1, [4], {4}) == {}

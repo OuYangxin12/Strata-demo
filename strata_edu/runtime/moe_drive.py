@@ -159,14 +159,14 @@ class MoEDrive:
     def _stage_blob(self, dst: torch.Tensor, host_blob: torch.Tensor) -> None:
         dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
 
-    def _upload_chunk(self, layer_idx, chunk, stage=None):
+    def _upload_chunk(self, layer_idx, chunk, stage=None, admission=None):
         if stage is None:
             stage = self.staging_arena
         stride = self.layout.slot_stride
         destinations = []
         for stage_slot, eid in enumerate(chunk):
             host_blob = self.store.get_blob(layer_idx, eid)
-            slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob)
+            slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob, admission)
             if slot == NOT_RESIDENT:
                 dst = stage[stage_slot * stride : stage_slot * stride + host_blob.numel()]
                 self._stage_blob(dst, host_blob)
@@ -204,6 +204,7 @@ class MoEDrive:
             launch(prepare(hits), self.staging_arena)
             return self.native.combine(x, parts, top)
 
+        admission = self.cache.plan_admission(layer, misses, refs) if self.cache.layer_admission else None
         compute = torch.cuda.current_stream(self.device)
         if self.async_dma:
             # Hits reference disjoint slots and can run while the first H2D is in flight.
@@ -217,7 +218,7 @@ class MoEDrive:
                 with torch.cuda.stream(self._dma_stream):
                     # Waiting on a never-recorded CUDA event is a no-op on first use.
                     self._dma_stream.wait_event(consumed)
-                    locations = self._upload_chunk(layer, chunk, stage)
+                    locations = self._upload_chunk(layer, chunk, stage, admission)
                     ready.record(self._dma_stream)
                 if start == 0 and hit_plan is not None:
                     launch(hit_plan, stage)
@@ -231,7 +232,7 @@ class MoEDrive:
         else:
             for start in range(0, len(misses), self.staging_cap):
                 chunk = misses[start:start + self.staging_cap]
-                locations = self._upload_chunk(layer, chunk)
+                locations = self._upload_chunk(layer, chunk, admission=admission)
                 experts = list(hits) if start == 0 else []
                 experts.extend(self._miss_slots(chunk, locations, refs))
                 launch(prepare(experts), self.staging_arena)

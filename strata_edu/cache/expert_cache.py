@@ -65,6 +65,8 @@ class ExpertCache:
         self.fill_on_miss = False
         self._fill_cursor = 0
         self.admissions = 0
+        self.layer_admission = False
+        self.replacements = 0
         self.full_slots = max(0, int(n_slots))
         self.live_slots = self.full_slots
         self.n_layers = n_layers
@@ -117,7 +119,49 @@ class ExpertCache:
         start = slot * self.layout.slot_stride
         return self.arena[start : start + self.layout.slot_stride]
 
-    def admit(self, layer, expert, blob, copy):
+    def plan_admission(self, layer, misses, routed):
+        """Reserve disjoint slots for this window before launching any copies.
+
+        Divide the budget evenly so a large prefill cannot starve later layers.
+        Never evict a hit (including hits in later chunks of this window).
+        """
+        if self._pending_swaps or self._borrowed_slots:
+            return {}
+        heat = self._heat[layer]
+        start = layer * self.full_slots // self.n_layers
+        stop = (layer + 1) * self.full_slots // self.n_layers
+        victims = []
+        for slot in range(start, stop):
+            owner = self._owner_of[slot]
+            if owner is None:
+                victims.append((-1., slot))
+            elif owner[0] == layer and owner[1] not in routed:
+                victims.append((heat[owner[1]], slot))
+        victims.sort()
+        plan = {}
+        for eid, (cold, slot) in zip(sorted(misses, key=heat.__getitem__, reverse=True), victims):
+            if heat[eid] <= cold:
+                break
+            plan[eid] = slot
+        return plan
+
+    def admit(self, layer, expert, blob, copy, plan=None):
+        if plan is not None:
+            slot = plan.get(expert, NOT_RESIDENT)
+            if slot == NOT_RESIDENT:
+                return slot
+            old = self._owner_of[slot]
+            copy(self._slot_view(slot)[:blob.numel()], blob)
+            if old is not None:
+                self._slot_of[old[0]][old[1]] = NOT_RESIDENT
+                self.replacements += 1
+            self._owner_of[slot] = (layer, expert)
+            self._slot_of[layer][expert] = slot
+            self.admissions += 1
+            return slot
+        return self._admit_free(layer, expert, blob, copy)
+
+    def _admit_free(self, layer, expert, blob, copy):
         """Fill a free slot on the provided copy stream. The caller fences reads. Never overwrite a live or borrowed slot."""
         if not self.fill_on_miss:
             return NOT_RESIDENT
