@@ -119,6 +119,7 @@ class StrataEngine:
         eos_token_id: Optional[int],
         tokenizer: Optional[TokenizerLike],
         vram_cache_mib: Optional[int] = None,
+        async_dma: bool = True,
     ) -> "StrataEngine":
         total = cfg.total_expert_pairs
         n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
@@ -141,6 +142,7 @@ class StrataEngine:
             cache.warmup_default(store)
 
         drive = MoEDrive(
+            async_dma=async_dma,
             cache=cache,
             store=store,
             layout=store.layout,
@@ -229,6 +231,7 @@ class StrataEngine:
         native_experts: bool = False,
         ram_reserve_mib: int = 0,
         vram_cache_mib: Optional[int] = None,
+        async_dma: bool = True,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -265,6 +268,7 @@ class StrataEngine:
             model=model,
             store=store,
             dev=dev,
+            async_dma=async_dma,
             vram_cache_mib=vram_cache_mib,
             vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
@@ -592,6 +596,9 @@ class StrataEngine:
             },
             "drive": {
                 "total_expert_calls": self.drive.stats.total_expert_calls,
+                "async_dma": self.drive.async_dma and self.drive.grouped_native,
+                "dma_batches": self.drive.stats.dma_batches,
+                "dma_reuses": self.drive.stats.dma_reuses,
                 "grouped_batches": self.drive.stats.grouped_batches,
                 "plan_reason": self.drive.plan.reason,
                 "cpu_miss_enabled": self.drive.miss_pool.cpu_miss_enabled,

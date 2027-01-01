@@ -118,7 +118,7 @@ class ExpertCache:
         return self.arena[start : start + self.layout.slot_stride]
 
     def admit(self, layer, expert, blob, copy):
-        """Fill a free slot on the compute stream. Never overwrite a live or borrowed slot."""
+        """Fill a free slot on the provided copy stream. The caller fences reads. Never overwrite a live or borrowed slot."""
         if not self.fill_on_miss:
             return NOT_RESIDENT
         while self._fill_cursor < self.live_slots and self._owner_of[self._fill_cursor] is not None:

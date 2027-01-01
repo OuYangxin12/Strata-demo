@@ -64,6 +64,7 @@ def main() -> None:
     vram.add_argument("--vram-slots", type=int)
     vram.add_argument("--vram-cache-mib", type=int, help="Fill native GPU slots on demand within this MiB budget")
     parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
+    parser.add_argument("--sync-dma", action="store_true", help="Use one staging buffer on the compute stream")
     parser.add_argument("--ram-capacity", type=int, default=None)
     parser.add_argument("--max-seq-len", type=int, default=None)
     parser.add_argument("--device", default="auto")
@@ -117,7 +118,8 @@ def main() -> None:
         engine = StrataEngine.from_qwen38_gguf(
             args.qwen38_gguf,
             lazy_experts=args.lazy_experts,
-            native_experts=args.native_experts, vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib,
+            async_dma=not args.sync_dma, native_experts=args.native_experts,
+            vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib,
             pack_cache_path=args.pack_cache,
             profile_path=args.profile,
             vram_slots=args.vram_slots,

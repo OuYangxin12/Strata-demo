@@ -124,14 +124,16 @@ class NativeKernels:
         hidden = torch.nn.functional.silu(gate) * up
         return self.linear(hidden, blob[fmt.down_offset:], "Q2_0", x.shape[1])
 
-    def grouped(self, x, arena, stage, stride, fmt, descriptors, scores, parts):
+    def upload_plan(self, descriptors):
+        return torch.tensor(descriptors, dtype=torch.int32, device="cpu",
+                            pin_memory=True).to(self.signs.device, non_blocking=True)
+
+    def grouped(self, x, arena, stage, stride, fmt, plan, scores, parts):
         """Two projection launches per group, independent of expert count."""
         from strata_edu.loaders.gguf_io import BLOCK_GEOMETRY
 
         h, d = x.shape[1], fmt.inter
-        count = len(descriptors)
-        plan = torch.tensor(descriptors, dtype=torch.int32, device="cpu",
-                            pin_memory=True).to(x.device, non_blocking=True)
+        count = len(plan)
         gu = torch.empty((count, 2*d), device=x.device, dtype=torch.float32)
         grid = self.grids[fmt.kind]
         _linear[(2*d, count)](x, arena, grid, self.signs, gu, h, 2*d, fmt.kind,

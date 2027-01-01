@@ -1,5 +1,9 @@
 """MoE Drive: 3-Way Hybrid Expert Execution (VRAM Hit + PCIe DMA Staging + CPU Pool).
 
+Native grouped CUDA dispatch alternates two staging banks on a dedicated
+DMA stream. The compute stream consumes a bank only after its ready event;
+DMA waits for the last projection to release that bank before overwriting it.
+
 Mirrors Strata's `Drive` (`engine/src/program/generate.cpp`):
 For each layer and each window of tokens `X [W, hidden_dim]`:
 1. Group routed `(row, k)` pairs by unique `expert_id` so every expert blob is read
@@ -22,7 +26,6 @@ from typing import Dict, List, Optional, Tuple
 
 import torch
 
-
 from strata_edu.cache.expert_cache import NOT_RESIDENT, ExpertCache
 from strata_edu.kernels.ops import BackendKind, moe_cached_expert
 from strata_edu.quant.q4 import ExpertBlobLayout
@@ -42,6 +45,8 @@ from strata_edu.storage.native_experts import NativeLayout
 class MoEDriveStats:
     total_expert_calls: int = 0
     grouped_batches: int = 0
+    dma_batches: int = 0
+    dma_reuses: int = 0
     vram_hit_calls: int = 0
     pcie_miss_calls: int = 0
     cpu_miss_calls: int = 0
@@ -68,6 +73,7 @@ class MoEDrive:
         link_gbs: float = 24.0,
         explicit_pcie_frac: Optional[float] = None,
         deterministic: bool = False,
+        async_dma: bool = True,
     ):
         self.grouped_native = True
         self.stable_native_order = deterministic
@@ -124,6 +130,17 @@ class MoEDrive:
             torch.cuda.Stream(device=self.device) if pcie_capable else None
         )
 
+        self.async_dma = async_dma and self.native is not None and pcie_capable
+        self._banks = []
+        self._next_bank = 0
+        if self.async_dma:
+            for arena in (self.staging_arena, torch.empty_like(self.staging_arena)):
+                # Ready protects the reader, consumed protects the next writer.
+                self._banks.append((arena, torch.cuda.Event(), torch.cuda.Event()))
+                arena.record_stream(self._dma_stream)
+            self.cache.arena.record_stream(self._dma_stream)
+            self._dma_stream.wait_stream(torch.cuda.current_stream(self.device))
+
         n_cpu_workers = plan.worker_override if plan.worker_override > 0 else workers
         self.cpu_pool = CpuExpertWorkerPool(n_workers=n_cpu_workers, layout=layout)
 
@@ -142,35 +159,30 @@ class MoEDrive:
     def _stage_blob(self, dst: torch.Tensor, host_blob: torch.Tensor) -> None:
         dst.copy_(host_blob, non_blocking=(self.device.type == "cuda"))
 
-    def _upload_chunk(self, layer_idx, chunk):
+    def _upload_chunk(self, layer_idx, chunk, stage=None):
+        if stage is None:
+            stage = self.staging_arena
         stride = self.layout.slot_stride
         destinations = []
         for stage_slot, eid in enumerate(chunk):
             host_blob = self.store.get_blob(layer_idx, eid)
             slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob)
             if slot == NOT_RESIDENT:
-                dst = self.staging_arena[stage_slot * stride : stage_slot * stride + host_blob.numel()]
+                dst = stage[stage_slot * stride : stage_slot * stride + host_blob.numel()]
                 self._stage_blob(dst, host_blob)
-                destinations.append((self.staging_arena, stage_slot))
+                destinations.append((stage, stage_slot))
             else:
                 destinations.append((self.cache.arena, slot))
             self.stats.pcie_bytes_total += host_blob.numel()
         return destinations
 
     def _grouped_layer(self, layer, x, weights, refs, hits, misses):
-        # Process each unique miss once. Staging is reused only after both
-        # projections of the preceding chunk have been enqueued on this stream.
         x, weights = x.contiguous(), weights.contiguous()
         rows, top = weights.shape
         parts = torch.empty((rows * top, x.shape[1] + 4), dtype=torch.float32, device=x.device)
         ranks = [0] * rows
-        for start in range(0, max(1, len(misses)), self.staging_cap):
-            chunk = misses[start:start + self.staging_cap]
-            locations = self._upload_chunk(layer, chunk)
-            experts = list(hits) if start == 0 else []
-            for eid, (arena, slot) in zip(chunk, locations):
-                experts.append((eid, slot if arena is self.cache.arena else -1 - slot))
-                self.stats.pcie_miss_calls += len(refs[eid])
+
+        def prepare(experts):
             plan = []
             for eid, slot in experts:
                 for row, pos in refs[eid]:
@@ -180,11 +192,57 @@ class MoEDrive:
                     dest = ref if self.stable_native_order else row * top + ranks[row]
                     plan.append((slot, ref, dest))
                     ranks[row] += 1
-            self.native.grouped(x, self.cache.arena, self.staging_arena,
+            return self.native.upload_plan(plan)
+
+        def launch(plan, stage):
+            self.native.grouped(x, self.cache.arena, stage,
                                 self.layout.slot_stride, self.layout.layers[layer],
                                 plan, weights, parts)
             self.stats.grouped_batches += 1
+
+        if not misses:
+            launch(prepare(hits), self.staging_arena)
+            return self.native.combine(x, parts, top)
+
+        compute = torch.cuda.current_stream(self.device)
+        if self.async_dma:
+            # Hits reference disjoint slots and can run while the first H2D is in flight.
+            # Queue the tiny descriptor transfer before the bulk traffic. Submit
+            # resident compute after starting DMA, without waiting for its bank.
+            hit_plan = prepare(hits) if hits else None
+            for start in range(0, len(misses), self.staging_cap):
+                chunk = misses[start:start + self.staging_cap]
+                stage, ready, consumed = self._banks[self._next_bank]
+                self._next_bank ^= 1
+                with torch.cuda.stream(self._dma_stream):
+                    # Waiting on a never-recorded CUDA event is a no-op on first use.
+                    self._dma_stream.wait_event(consumed)
+                    locations = self._upload_chunk(layer, chunk, stage)
+                    ready.record(self._dma_stream)
+                if start == 0 and hit_plan is not None:
+                    launch(hit_plan, stage)
+                miss_plan = prepare(self._miss_slots(chunk, locations, refs))
+                compute.wait_event(ready)
+                launch(miss_plan, stage)
+                consumed.record(compute)
+                if self.stats.dma_batches >= 2:
+                    self.stats.dma_reuses += 1
+                self.stats.dma_batches += 1
+        else:
+            for start in range(0, len(misses), self.staging_cap):
+                chunk = misses[start:start + self.staging_cap]
+                locations = self._upload_chunk(layer, chunk)
+                experts = list(hits) if start == 0 else []
+                experts.extend(self._miss_slots(chunk, locations, refs))
+                launch(prepare(experts), self.staging_arena)
         return self.native.combine(x, parts, top)
+
+    def _miss_slots(self, chunk, locations, refs):
+        experts = []
+        for eid, (arena, slot) in zip(chunk, locations):
+            experts.append((eid, slot if arena is self.cache.arena else -1 - slot))
+            self.stats.pcie_miss_calls += len(refs[eid])
+        return experts
 
     def begin_window(self) -> None:
         self._win_cpu_ms = 0.0
@@ -345,4 +403,6 @@ class MoEDrive:
         return out_acc.to(x_norm.dtype)
 
     def close(self) -> None:
+        if self._banks:
+            self._dma_stream.synchronize()
         self.cpu_pool.close()

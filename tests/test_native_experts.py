@@ -118,14 +118,30 @@ def test_grouped_native_mixed_routes(monkeypatch, stable):
                 drive.grouped_native = False
                 expected = drive.forward_layer(layer, x, ids, scores)
                 drive.grouped_native = True
+                uploads = []
+                stage_blob = drive._stage_blob
+
+                def checked_copy(dst, src):
+                    assert torch.cuda.current_stream() == drive._dma_stream
+                    uploads.append(dst.untyped_storage().data_ptr())
+                    stage_blob(dst, src)
+
                 with monkeypatch.context() as guard:
+                    guard.setattr(drive, "_stage_blob", checked_copy)
                     def forbidden(*args, **kwargs):
                         raise AssertionError("per-expert synchronization or scalar fallback")
                     guard.setattr(torch.Tensor, "item", forbidden)
                     guard.setattr(drive, "_run_expert", forbidden)
                     actual = drive.forward_layer(layer, x, ids, scores)
                 torch.testing.assert_close(actual, expected, rtol=0, atol=0)
-                assert drive.stats.grouped_batches == 5
+                assert drive.stats.grouped_batches == 6  # hits + five DMA chunks
+                assert drive.stats.dma_batches == 5 and drive.stats.dma_reuses == 3
+                assert drive._banks[0][0].data_ptr() != drive._banks[1][0].data_ptr()
+                assert uploads == [drive._banks[(i // 3) % 2][0].data_ptr() for i in range(13)]
+                drive.async_dma = False
+                sync = drive.forward_layer(layer, x, ids, scores)
+                torch.testing.assert_close(sync, actual, rtol=0, atol=0)
+                drive.async_dma = True
                 cache.fill_on_miss = True
                 single = drive.forward_layer(layer, x[:1], ids[:1], scores[:1])
                 assert cache.admissions == 2
@@ -137,11 +153,13 @@ def test_grouped_native_mixed_routes(monkeypatch, stable):
                 # The two new admissions are now hits; this route requires no staging.
                 hids = torch.tensor([[2, 6, 0, 1]], device="cuda")
                 weights = scores[:1, :4]
+                batches = drive.stats.dma_batches
                 before = drive.stats.pcie_bytes_total
                 hit = drive.forward_layer(layer, x[:1], hids, weights)
                 drive.grouped_native = False
                 oracle = drive.forward_layer(layer, x[:1], hids, weights)
                 assert drive.stats.pcie_bytes_total == before
+                assert drive.stats.dma_batches == batches
                 torch.testing.assert_close(hit, oracle, rtol=0, atol=0)
             finally:
                 drive.close()
