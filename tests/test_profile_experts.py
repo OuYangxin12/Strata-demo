@@ -28,6 +28,10 @@ def test_continuous_report_rejects_unmatched_work():
         compare(old, dict(new, runs=[dict(run, tokens=[1, 3])]))
     with pytest.raises(ValueError, match="pcie_bytes_total"):
         compare(old, dict(new, runs=[dict(run, pcie_bytes_total=0)]))
+    adaptive = dict(new, adaptive_cache=True, runs=[dict(run, disk_reads=5, pcie_bytes_total=512)])
+    assert compare(dict(old, grouped=True), adaptive)[0]["matched_tokens"] == 2
+    with pytest.raises(ValueError, match="total_expert_calls"):
+        compare(old, dict(adaptive, runs=[dict(run, total_expert_calls=1)]))
     changed = dict(run, tokens=[7, 8])
     with pytest.raises(ValueError, match="warming"):
         compare(dict(old, runs=[run, changed]), dict(new, runs=[run, changed]))
