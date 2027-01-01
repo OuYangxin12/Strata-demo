@@ -78,6 +78,7 @@ class MoEDrive:
     ):
         self.grouped_native = True
         self.adaptive_grouping = True
+        self.coordinate_cache = True
         self.stable_native_order = deterministic
         self.native = None
         if isinstance(layout, NativeLayout):
@@ -167,7 +168,10 @@ class MoEDrive:
         stride = self.layout.slot_stride
         destinations = []
         for stage_slot, eid in enumerate(chunk):
-            host_blob = self.store.get_blob(layer_idx, eid)
+            if self.coordinate_cache and admission and eid in admission:
+                host_blob = self.store.take_for_gpu(layer_idx, eid)
+            else:
+                host_blob = self.store.get_blob(layer_idx, eid)
             slot = self.cache.admit(layer_idx, eid, host_blob, self._stage_blob, admission)
             if slot == NOT_RESIDENT:
                 dst = stage[stage_slot * stride : stage_slot * stride + host_blob.numel()]

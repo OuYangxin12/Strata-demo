@@ -172,6 +172,7 @@ def main():
     parser.add_argument("--prompt", default="Hello")
     parser.add_argument("--tokens", type=int, default=3)
     parser.add_argument("--ram-reserve-mib", type=int, default=0, help="Extra pageable native expert cache in MiB")
+    parser.add_argument("--independent-cache", action="store_true", help="Retain host copies of GPU admissions")
     parser.add_argument("--static-cache", action="store_true", help="Disable native per-layer admission")
     parser.add_argument("--split-decode", action="store_true", help="Disable single-token group merging")
     parser.add_argument("--sync-dma", action="store_true", help="Use one staging buffer on the compute stream")
@@ -196,7 +197,8 @@ def main():
     args.output.parent.mkdir(parents=True, exist_ok=True)
     start = perf_counter()
     e = StrataEngine.from_qwen38_gguf(args.gguf, lazy_experts=not args.native_experts,
-        async_dma=not args.sync_dma, adaptive_cache=not args.static_cache, native_experts=args.native_experts,
+        async_dma=not args.sync_dma, adaptive_cache=not args.static_cache,
+        coordinate_cache=not args.independent_cache, native_experts=args.native_experts,
         vram_cache_mib=args.vram_cache_mib, ram_reserve_mib=args.ram_reserve_mib, device="cuda",
         backend="triton", max_seq_len=128, vram_slots=args.vram_slots, ram_capacity=args.ram_capacity)
     try:

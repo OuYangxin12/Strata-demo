@@ -121,6 +121,7 @@ class StrataEngine:
         vram_cache_mib: Optional[int] = None,
         async_dma: bool = True,
         adaptive_cache: bool = True,
+        coordinate_cache: bool = True,
     ) -> "StrataEngine":
         total = cfg.total_expert_pairs
         n_slots = total // 2 if vram_slots is None else max(0, min(int(vram_slots), total))
@@ -156,6 +157,7 @@ class StrataEngine:
         if (adaptive_cache and drive.native is not None and cache.fill_on_miss
                 and not cache.admissions and profile_path is None and n_slots >= cfg.n_layers):
             cache.layer_admission = True
+            drive.coordinate_cache = coordinate_cache
             cache.heat_decay = 0.95
         return cls(
             cfg=cfg,
@@ -238,6 +240,7 @@ class StrataEngine:
         vram_cache_mib: Optional[int] = None,
         async_dma: bool = True,
         adaptive_cache: bool = True,
+        coordinate_cache: bool = True,
     ) -> "StrataEngine":
         """Load a Qwen3.8-Flash-Next GGUF model (single or multi-shard) into Strata-Edu."""
         dev = torch.device("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else torch.device(device)
@@ -276,6 +279,7 @@ class StrataEngine:
             dev=dev,
             async_dma=async_dma,
             adaptive_cache=adaptive_cache and native_experts,
+            coordinate_cache=coordinate_cache,
             vram_cache_mib=vram_cache_mib,
             vram_slots=16 if (native_experts or lazy_experts) and vram_slots is None else vram_slots,
             profile_path=profile_path,
@@ -589,6 +593,7 @@ class StrataEngine:
                 "hits": self.cache.stats.hits,
                 "misses": self.cache.stats.misses,
                 "layer_admission": self.cache.layer_admission,
+                "coordinate_cache": self.cache.layer_admission and self.drive.coordinate_cache,
                 "replacements": self.cache.replacements,
                 "hit_rate": round(self.cache.stats.hit_rate, 4),
                 "swaps_scheduled": self.cache.stats.swaps_scheduled,

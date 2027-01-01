@@ -27,7 +27,7 @@ def compare(reference, candidate):
     dma_comparison = (reference["grouped"] and not reference.get("async_dma", False)
                       and candidate.get("async_dma", False))
     policy_change = any(reference.get(k, False) != candidate.get(k, False)
-                        for k in ("adaptive_cache", "adaptive_grouping"))
+                        for k in ("adaptive_cache", "adaptive_grouping", "coordinate_cache"))
     if not candidate["grouped"] or (reference["grouped"] and not (dma_comparison or policy_change)):
         raise ValueError("Expected a grouped candidate and different execution policies")
     for field in ("model", "gpu", "torch", "threads", "prompt_ids", "max_new", "slots"):
@@ -45,7 +45,9 @@ def compare(reference, candidate):
             raise ValueError(f"Run {i}: output changed after warming the cache")
         counters = ["total_expert_calls"]
         if reference.get("adaptive_cache", False) == candidate.get("adaptive_cache", False):
-            counters.extend(["disk_reads", "pcie_bytes_total"])
+            counters.append("pcie_bytes_total")
+            if reference.get("coordinate_cache", False) == candidate.get("coordinate_cache", False):
+                counters.append("disk_reads")
         for key in counters:
             if old[key] != new[key]:
                 raise ValueError(f"Run {i}: different {key}")
@@ -62,6 +64,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("gguf", type=Path)
     p.add_argument("--output", type=Path, required=True)
+    p.add_argument("--independent-cache", action="store_true", help="Retain host copies of GPU admissions")
     p.add_argument("--static-cache", action="store_true", help="Keep the initial fill-on-miss slots")
     p.add_argument("--split-decode", action="store_true", help="Disable the single-token fast path")
     p.add_argument("--paired-dma", action="store_true",
@@ -89,12 +92,14 @@ def main():
         adaptive_cache=not (args.static_cache or args.scalar or args.legacy_order),
         ram_capacity=2048, ram_reserve_mib=4096)
     try:
+        e.drive.coordinate_cache = e.cache.layer_admission and not args.independent_cache
         e.drive.grouped_native = not args.scalar
         e.drive.adaptive_grouping = not (args.split_decode or args.scalar or args.legacy_order)
         e.drive.stable_native_order = not args.legacy_order
         ids = e.tokenizer.encode(PROMPT, add_bos=True)
         torch.cuda.synchronize()
-        data = dict(adaptive_cache=e.cache.layer_admission, adaptive_grouping=e.drive.adaptive_grouping,
+        data = dict(coordinate_cache=e.drive.coordinate_cache,
+                    adaptive_cache=e.cache.layer_admission, adaptive_grouping=e.drive.adaptive_grouping,
                     async_dma=e.drive.async_dma, grouped=not args.scalar, stable_order=not args.legacy_order, model=args.gguf.name, gpu=torch.cuda.get_device_name(),
                     torch=str(torch.__version__), threads=torch.get_num_threads(),
                     prompt=PROMPT, prompt_ids=ids, max_new=args.tokens, slots=e.cache.slots,
@@ -122,6 +127,7 @@ def main():
                        text=e.tokenizer.decode(r.output_tokens, skip_special=True),
                        hit_rate=r.vram_hit_rate, peak_mib=torch.cuda.max_memory_allocated()/2**20)
             for group, key in [("drive", "pcie_bytes_total"), ("tier1_2_store", "disk_reads"),
+                               ("tier1_2_store", "gpu_bypasses"), ("tier1_2_store", "ram_hits"),
                                ("tier0_vram_cache", "replacements"), ("drive", "single_groups"),
                                ("drive", "dma_batches"), ("drive", "dma_reuses"),
                                ("drive", "grouped_batches"), ("drive", "total_expert_calls")]:

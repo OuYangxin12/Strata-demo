@@ -47,11 +47,27 @@ class NativeExpertStore(ExpertStore):
         self.reserve_limit = reserve_bytes
         self.reserve_used = 0
         self.reserve_hits = 0
+        self.gpu_bypasses = 0
         self._reserve = OrderedDict()
         self.reader = ShardedGGUFReader(path)
 
     def is_in_ram(self, layer, expert):
         return super().is_in_ram(layer, expert) or (layer, expert) in self._reserve
+
+    def take_for_gpu(self, layer, expert):
+        """Transfer ownership to a resident GPU slot without polluting the host LRUs."""
+        self.gpu_bypasses += 1
+        key = (layer, expert)
+        blob = self._ram_lru.pop(key, None)
+        if blob is None:
+            blob = self._reserve.pop(key, None)
+            if blob is None:
+                return self._read_from_disk(layer, expert)
+            self.reserve_used -= blob.numel()
+            self.reserve_hits += 1
+            blob = self._alloc_host_blob(blob)
+        self.stats.ram_hits += 1
+        return blob
 
     def get_blob(self, layer, expert):
         key = (layer, expert)
@@ -78,7 +94,7 @@ class NativeExpertStore(ExpertStore):
         return self._put_ram(key, blob)
 
     def reserve_stats(self):
-        return dict(reserve_limit_bytes=self.reserve_limit, reserve_used_bytes=self.reserve_used,
+        return dict(gpu_bypasses=self.gpu_bypasses, reserve_limit_bytes=self.reserve_limit, reserve_used_bytes=self.reserve_used,
                     reserve_experts=len(self._reserve), reserve_hits=self.reserve_hits)
 
 
