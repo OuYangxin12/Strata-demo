@@ -168,7 +168,9 @@ class MoEDrive:
             stage = self.staging_arena
         stride = self.layout.slot_stride
         destinations = []
-        if self.prefetch_experts and self.native is not None and self.grouped_native:
+        # Small decode batches rarely hide a worker hand-off.
+        if (self.prefetch_experts and self.native is not None and self.grouped_native
+                and len(chunk) >= 8):
             self.store.prefetch(layer_idx, chunk)
         for stage_slot, eid in enumerate(chunk):
             if self.coordinate_cache and admission and eid in admission:

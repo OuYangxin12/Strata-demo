@@ -71,7 +71,7 @@ class NativeExpertStore(ExpertStore):
                 continue
             if self._pool is None:
                 self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="gguf-prefetch")
-            self._pending[key] = self._pool.submit(self._load_mapped, layer, eid)
+            self._pending[key] = self._pool.submit(self._load_mapped, layer, eid, concurrent=True)
 
     def take_for_gpu(self, layer, expert):
         """Transfer ownership to a resident GPU slot without polluting the host LRUs."""
@@ -121,7 +121,7 @@ class NativeExpertStore(ExpertStore):
     def _read_from_disk(self, layer, expert):
         future = self._pending.pop((layer, expert), None)
         if future is None:
-            blob = self._load_mapped(layer, expert)
+            blob = self._load_mapped(layer, expert, concurrent=bool(self._pending))
         else:
             self.prefetch_ready += int(future.done())
             blob = future.result()
@@ -130,14 +130,14 @@ class NativeExpertStore(ExpertStore):
         self.stats.disk_bytes_read += blob.numel()
         return blob
 
-    def _load_mapped(self, layer, expert):
+    def _load_mapped(self, layer, expert, *, concurrent=False):
         if not 0 <= layer < self.n_layers or not 0 <= expert < self.n_experts:
             raise IndexError(f"Invalid expert {layer}/{expert}")
         fmt = self.layout.layers[layer]
         # Copy each mapped slice straight into its final host allocation.
         # No mmap slice bytes, concatenation buffer or second pinning copy.
         blob = torch.empty(fmt.nbytes, dtype=torch.uint8, pin_memory=self.pin_memory)
-        dst = blob.numpy()
+        dst = blob.numpy() if concurrent else memoryview(blob.numpy())
         offset = 0
         for role in ("gate", "up", "down"):
             name = f"blk.{layer}.ffn_{role}_exps.weight"
@@ -147,9 +147,12 @@ class NativeExpertStore(ExpertStore):
             start = owner.data_start + info.offset + expert * size
             if start + size > len(owner._mm):
                 raise EOFError(f"Truncated GGUF expert {layer}/{expert}")
-            # NumPy releases the GIL during these large copies.
-            src = np.frombuffer(owner._mm, dtype=np.uint8, count=size, offset=start)
-            np.copyto(dst[offset:offset + size], src)
+            if concurrent:
+                # NumPy releases the GIL while the other thread reads its slices.
+                src = np.frombuffer(owner._mm, dtype=np.uint8, count=size, offset=start)
+                np.copyto(dst[offset:offset + size], src)
+            else:
+                dst[offset:offset + size] = memoryview(owner._mm)[start:start + size]
             offset += size
         if offset != fmt.nbytes:
             raise EOFError(f"Truncated GGUF expert {layer}/{expert}")

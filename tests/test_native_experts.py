@@ -111,9 +111,10 @@ def test_bounded_prefetch_and_shutdown(monkeypatch):
     started, release = threading.Event(), threading.Event()
     driver = threading.get_ident()
 
-    def load(layer, eid):
+    def load(layer, eid, *, concurrent):
         assert not closed
         if eid == 6:
+            assert concurrent
             assert threading.get_ident() != driver
             started.set()
             assert release.wait(5)
